@@ -289,6 +289,10 @@ func (a *aiAdapter) doOnce(
 
 	content := extractResponseText(&a2aResp)
 	terminalHandoff := hasTerminalHandoff(&a2aResp)
+	proof := responseProvenance(&a2aResp)
+	if req.KnowledgeGrant != "" && proof == "" {
+		return nil, false, errors.New("pipeline.ai.protected_response_missing_provenance")
+	}
 
 	slog.Info("pipeline.ai.http.completed",
 		"contact_id", req.ContactID,
@@ -296,7 +300,7 @@ func (a *aiAdapter) doOnce(
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
 
-	return &model.NormalizedResponse{Content: content, TerminalHandoff: terminalHandoff, KnowledgeProvenance: responseProvenance(&a2aResp)}, false, nil
+	return &model.NormalizedResponse{Content: content, TerminalHandoff: terminalHandoff, KnowledgeProvenance: proof}, false, nil
 }
 
 // isRetryableStatus reports whether an HTTP status from the AI Processor is a
