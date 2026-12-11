@@ -89,6 +89,15 @@ func (d *dispatchEngineImpl) Dispatch(
 	// postback after the text parts (see below). The CRM also re-detects media
 	// from the text as a fallback, so this is an optimization, not the only path.
 	residual, atts := extractMediaURLs(content)
+	if aiModel.ResponseProvenance(ctx) != "" {
+		// The attestation covers the exact text. Never transform it or silently
+		// drop its proof during segmentation, signatures, or media extraction.
+		if cfg.MessageSignature != "" || len(atts) != 0 {
+			return errors.New("protected response cannot be transformed for delivery")
+		}
+		residual = content
+		cfg.TextSegmentationEnabled = false
+	}
 
 	// A terminal handoff should be one CRM message: its trusted force marker
 	// must not be repeated across independently dispatched segments.
