@@ -9,6 +9,7 @@ COPY . .
 RUN go build -o bin/evo-bot-runtime ./cmd/server
 
 FROM alpine:3.24
+RUN apk upgrade --no-cache
 
 WORKDIR /app
 COPY --from=builder /app/bin/evo-bot-runtime .
