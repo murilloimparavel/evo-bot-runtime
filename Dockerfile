@@ -1,4 +1,4 @@
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 
 WORKDIR /app
 
@@ -8,7 +8,8 @@ RUN go mod download
 COPY . .
 RUN go build -o bin/evo-bot-runtime ./cmd/server
 
-FROM alpine:3.20
+FROM alpine:3.24
+RUN apk upgrade --no-cache
 
 WORKDIR /app
 COPY --from=builder /app/bin/evo-bot-runtime .

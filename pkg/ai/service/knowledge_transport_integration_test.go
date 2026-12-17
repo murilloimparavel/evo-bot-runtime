@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/EvolutionAPI/evo-bot-runtime/pkg/ai/model"
 )
@@ -56,7 +57,7 @@ func TestKnowledgeTransportPreservesSignedBodyAcrossRetry(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(model.A2AResponse{Result: &model.A2AResult{Artifacts: []model.A2AArtifact{{Parts: []model.A2APart{{Type: "text", Text: "ok"}}}}}})
+		_ = json.NewEncoder(w).Encode(model.A2AResponse{Result: &model.A2AResult{Artifacts: []model.A2AArtifact{{Parts: []model.A2APart{{Type: "text", Text: "ok"}, {Type: "data", Data: map[string]any{"knowledge_provenance": "synthetic-proof"}}}}}}})
 	}))
 	defer processor.Close()
 	roots := x509.NewCertPool()
@@ -84,5 +85,17 @@ func TestKnowledgeTransportRejectsMissingSessionUUIDs(t *testing.T) {
 	_, err := NewAIAdapter(1, 0, 1).Call(context.Background(), &model.A2ARequest{ConversationID: 1, ContactID: 2})
 	if err == nil {
 		t.Fatal("numeric fallback must fail closed")
+	}
+}
+
+func TestProtectedResponseWithoutProvenanceFailsClosed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(model.A2AResponse{Result: &model.A2AResult{Artifacts: []model.A2AArtifact{{Parts: []model.A2APart{{Type: "text", Text: "unverified"}}}}}})
+	}))
+	defer server.Close()
+	adapter := NewAIAdapter(5, 0, 1).(*aiAdapter)
+	result, retry, err := adapter.doOnce(context.Background(), server.URL, []byte(`{}`), &model.A2ARequest{KnowledgeGrant: "test"}, time.Now())
+	if err == nil || retry || result != nil {
+		t.Fatalf("unverified protected response accepted: result=%v retry=%v err=%v", result, retry, err)
 	}
 }
