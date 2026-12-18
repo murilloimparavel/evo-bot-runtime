@@ -111,7 +111,7 @@ func TestCall_RetriesOn503ThenSucceeds(t *testing.T) {
 	}
 }
 
-func TestCall_ExhaustsRetriesOnPersistent500(t *testing.T) {
+func TestCall_RequiresReconciliationOn500(t *testing.T) {
 	var calls int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls, 1)
@@ -120,11 +120,11 @@ func TestCall_ExhaustsRetriesOnPersistent500(t *testing.T) {
 	defer server.Close()
 
 	adapter := aiService.NewAIAdapter(30, 2, 1)
-	if _, err := adapter.Call(context.Background(), retryReq(server.URL)); err == nil {
-		t.Fatal("expected error after exhausting retries, got nil")
+	if _, err := adapter.Call(context.Background(), retryReq(server.URL)); !errors.Is(err, aiService.ErrAmbiguous) {
+		t.Fatalf("expected ambiguous outcome, got %v", err)
 	}
-	if got := atomic.LoadInt32(&calls); got != 3 {
-		t.Errorf("server calls = %d, want 3 (1 + 2 retries)", got)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("server calls = %d, want 1 (ambiguous outcome)", got)
 	}
 }
 
@@ -145,26 +145,20 @@ func TestCall_DoesNotRetryOn400(t *testing.T) {
 	}
 }
 
-func TestCall_RetriesOnNetworkErrorThenSucceeds(t *testing.T) {
+func TestCall_NetworkErrorRequiresReconciliation(t *testing.T) {
 	var calls int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if atomic.AddInt32(&calls, 1) == 1 {
-			panic(http.ErrAbortHandler) // abruptly close the connection -> client network error
-		}
-		writeOK(w)
+		atomic.AddInt32(&calls, 1)
+		panic(http.ErrAbortHandler)
 	}))
 	defer server.Close()
-
 	adapter := aiService.NewAIAdapter(30, 2, 1)
-	resp, err := adapter.Call(context.Background(), retryReq(server.URL))
-	if err != nil {
-		t.Fatalf("expected success after network retry, got error: %v", err)
+	_, err := adapter.Call(context.Background(), retryReq(server.URL))
+	if !errors.Is(err, aiService.ErrAmbiguous) {
+		t.Fatalf("expected ambiguous outcome, got %v", err)
 	}
-	if resp.Content != "ok" {
-		t.Errorf("content = %q, want ok", resp.Content)
-	}
-	if got := atomic.LoadInt32(&calls); got != 2 {
-		t.Errorf("server calls = %d, want 2", got)
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("server calls = %d, want 1", got)
 	}
 }
 

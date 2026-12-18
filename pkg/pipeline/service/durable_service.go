@@ -182,6 +182,14 @@ func (s *durableService) run(t *repository.DurableTurn) {
 	if t.Phase != "dispatch" {
 		response, err := s.ai.Call(ctx, &aiModel.A2ARequest{OutgoingURL: last.OutgoingURL, ContactID: last.ContactID, ConversationID: last.ConversationID, MessageID: batchID, SourceMessageIDs: ids, AgentBotID: last.AgentBotID, ApiKey: last.ApiKey, Message: strings.Join(texts, "\n\n"), Metadata: last.Metadata, Attachments: atts})
 		if err != nil || response == nil || !validAIResponse(response.Content) {
+			if errors.Is(err, aiIface.ErrAmbiguous) {
+				s.quarantine(t, "processor_outcome_unknown")
+				return
+			}
+			if errors.Is(err, aiIface.ErrProcessorConflict) {
+				s.quarantine(t, "processor_conflict")
+				return
+			}
 			slog.Warn("pipeline.turn.ai_failed", "conversation_id", last.ConversationID, "revision", t.Revision, "reason", aiFailureReason(err, response))
 			s.failureNotice(ctx, t, last, batchID)
 			s.retry(t)
@@ -193,7 +201,7 @@ func (s *durableService) run(t *repository.DurableTurn) {
 		done()
 		if err != nil {
 			slog.Error("pipeline.turn.result_save_failed", "conversation_id", last.ConversationID, "revision", t.Revision)
-			s.retry(t)
+			s.quarantine(t, "result_save_unknown")
 			return
 		}
 		if !ok {
@@ -229,14 +237,14 @@ func (s *durableService) run(t *repository.DurableTurn) {
 			return
 		}
 		slog.Warn("pipeline.turn.dispatch_failed", "conversation_id", last.ConversationID, "revision", t.Revision, "attempt", t.Attempts)
-		s.retry(t)
+		s.quarantine(t, "dispatch_outcome_unknown")
 		return
 	}
 	c, done := cleanupCtx()
 	ok, err := s.repo.CompleteTurn(c, t)
 	done()
 	if err != nil {
-		s.retry(t)
+		s.quarantine(t, "completion_outcome_unknown")
 		return
 	}
 	if ok {
@@ -280,7 +288,26 @@ func aiFailureReason(err error, response *aiModel.NormalizedResponse) string {
 	return "unclassified_error"
 }
 
+const maxDurableAttempts = 6
+
+func (s *durableService) quarantine(t *repository.DurableTurn, reason string) {
+	c, done := cleanupCtx()
+	defer done()
+	ok, err := s.repo.QuarantineTurn(c, t, reason)
+	if err != nil {
+		slog.Error("pipeline.turn.quarantine_failed", "revision", t.Revision)
+		return
+	}
+	if ok {
+		slog.Warn("pipeline.turn.reconciliation_required", "revision", t.Revision, "reason", reason)
+	}
+}
+
 func (s *durableService) retry(t *repository.DurableTurn) {
+	if t.Attempts >= maxDurableAttempts {
+		s.quarantine(t, "attempt_limit")
+		return
+	}
 	delay := time.Second * time.Duration(1<<min(t.Attempts, 6))
 	c, done := cleanupCtx()
 	defer done()

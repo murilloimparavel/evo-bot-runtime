@@ -22,6 +22,12 @@ import (
 	"github.com/EvolutionAPI/evo-bot-runtime/pkg/ai/model"
 )
 
+// ErrProcessorConflict requires reconciliation after bounded request retries.
+var ErrProcessorConflict = errors.New("processor session requires reconciliation")
+
+// ErrAmbiguous means the remote operation may have completed.
+var ErrAmbiguous = errors.New("processor outcome requires reconciliation")
+
 // maxResponseBytes caps the AI Processor response body to prevent OOM on oversized payloads.
 const maxResponseBytes = 1 << 20 // 1 MiB
 
@@ -167,16 +173,8 @@ func (a *aiAdapter) Call(ctx context.Context, req *model.A2ARequest) (*model.Nor
 		req.KnowledgeGrant = grant
 	}
 
-	// EVO-2167: retry the send on transient failures (5xx/429/network) with
-	// exponential backoff + jitter. The body is built once and reused per attempt.
-	//
-	// Idempotency caveat (the card flagged this to validate): retrying 502/504/network
-	// can re-run an attempt the AI Processor already processed but whose response was
-	// lost in transit → a duplicate agent turn (ADK history, tool calls, LLM cost).
-	// The customer still gets exactly one reply: dispatch runs once, only after a
-	// successful attempt. The request body is byte-identical on every retry (built
-	// once above), so suppressing the duplicate server-side turn is the AI Processor's
-	// responsibility — tracked in EVO-2166. Keep this path free of extra side effects.
+	// Retry only explicit transient responses. A lost response may follow
+	// execution of tools, so uncertain transport outcomes require review.
 	attempts := a.maxRetries + 1
 	perAttempt := time.Duration(a.timeoutSecs) * time.Second
 
@@ -257,7 +255,7 @@ func (a *aiAdapter) doOnce(
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, false, brtErrors.ErrPipelineCancelled
+			return nil, false, fmt.Errorf("%w: %w", ErrAmbiguous, brtErrors.ErrPipelineCancelled)
 		}
 		if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
 			slog.Warn("pipeline.ai.http.timeout",
@@ -265,10 +263,10 @@ func (a *aiAdapter) doOnce(
 				"conversation_id", req.ConversationID,
 				"timeout_secs", a.timeoutSecs,
 			)
-			return nil, false, brtErrors.ErrAITimeout
+			return nil, false, fmt.Errorf("%w: %w", ErrAmbiguous, brtErrors.ErrAITimeout)
 		}
-		// Transient network error (connection refused/reset, e.g. during a deploy).
-		return nil, true, fmt.Errorf("pipeline.ai.http: %w", err)
+		// The server may have executed the request before the connection failed.
+		return nil, false, fmt.Errorf("%w: %w", ErrAmbiguous, err)
 	}
 	defer resp.Body.Close()
 
@@ -277,18 +275,28 @@ func (a *aiAdapter) doOnce(
 		// Retry only that explicit 409; payload conflicts and expired claims remain
 		// permanent so the runtime cannot accidentally repeat side effects.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == 500 || resp.StatusCode == 502 || resp.StatusCode == 504 {
+			return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrAmbiguous)
+		}
 		retryable := isRetryableStatus(resp.StatusCode) ||
 			(resp.StatusCode == http.StatusConflict && bytes.Contains(body, []byte("Request already in progress")))
+		if resp.StatusCode == http.StatusConflict {
+			return nil, retryable, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorConflict)
+		}
 		return nil, retryable, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor", resp.StatusCode)
 	}
 
 	var a2aResp model.A2AResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&a2aResp); err != nil {
-		return nil, false, fmt.Errorf("pipeline.ai.decode: %w", err)
+		return nil, false, fmt.Errorf("%w: invalid response: %w", ErrAmbiguous, err)
 	}
 
 	content := extractResponseText(&a2aResp)
 	terminalHandoff := hasTerminalHandoff(&a2aResp)
+	proof := responseProvenance(&a2aResp)
+	if req.KnowledgeGrant != "" && proof == "" {
+		return nil, false, errors.New("pipeline.ai.protected_response_missing_provenance")
+	}
 
 	slog.Info("pipeline.ai.http.completed",
 		"contact_id", req.ContactID,
@@ -296,7 +304,7 @@ func (a *aiAdapter) doOnce(
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
 
-	return &model.NormalizedResponse{Content: content, TerminalHandoff: terminalHandoff, KnowledgeProvenance: responseProvenance(&a2aResp)}, false, nil
+	return &model.NormalizedResponse{Content: content, TerminalHandoff: terminalHandoff, KnowledgeProvenance: proof}, false, nil
 }
 
 // isRetryableStatus reports whether an HTTP status from the AI Processor is a
