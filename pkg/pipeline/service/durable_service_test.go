@@ -3,6 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"github.com/EvolutionAPI/evo-bot-runtime/internal/testhelpers"
+	aiService "github.com/EvolutionAPI/evo-bot-runtime/pkg/ai/service"
+	"github.com/redis/go-redis/v9"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -143,40 +147,43 @@ func TestDurableWorkerNewRevisionWaitsForOldCallAndSuppressesOldResult(t *testin
 		t.Fatal("fresh turn not delivered")
 	}
 }
-func TestDurableWorkerRetriesSavedDispatchWithoutRegeneratingAI(t *testing.T) {
+func TestDurableWorkerQuarantinesUncertainDispatch(t *testing.T) {
 	c := time.Now().UnixNano() % 1000000000000
 	var aiCalls, dispatchCalls atomic.Int32
-	done := make(chan struct{}, 1)
 	ai := &mockAIAdapter{callFn: func(context.Context, *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
 		aiCalls.Add(1)
 		return &aiModel.NormalizedResponse{Content: "persisted answer"}, nil
 	}}
-	d := &mockDispatchEngine{dispatchFn: func(_ context.Context, _, _ int64, c string, _ model.BotConfig, _ bool, _ string) error {
-		if dispatchCalls.Add(1) == 1 {
-			return errors.New("lost HTTP acknowledgement")
-		}
-		if c != "persisted answer" {
-			t.Error("response changed on replay")
-		}
-		done <- struct{}{}
-		return nil
+	d := &mockDispatchEngine{dispatchFn: func(context.Context, int64, int64, string, model.BotConfig, bool, string) error {
+		dispatchCalls.Add(1)
+		return errors.New("lost HTTP acknowledgement")
 	}}
-	s, repo := testDurableSvc(t, ai, d)
+	s, _ := testDurableSvc(t, ai, d)
+	client := redis.NewClient(testhelpers.RedisOptions())
+	defer client.Close()
 	ctx := context.Background()
-	defer repo.CancelTurn(ctx, c, c)
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
+	defer client.Del(ctx, key, key+":lease")
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:quarantine", key)
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:ready", key)
 	if err := s.Process(ctx, durableEvent(c, "hello", "hello")); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Start(); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("dispatch not retried")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() != nil {
+		time.Sleep(20 * time.Millisecond)
 	}
-	if aiCalls.Load() != 1 {
-		t.Fatalf("AI regenerated %d times", aiCalls.Load())
+	if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() != nil {
+		t.Fatal("dispatch not quarantined")
+	}
+	if aiCalls.Load() != 1 || dispatchCalls.Load() != 1 {
+		t.Fatalf("AI=%d dispatch=%d", aiCalls.Load(), dispatchCalls.Load())
+	}
+	if !strings.Contains(client.Get(ctx, key).Val(), "persisted answer") {
+		t.Fatal("saved response lost")
 	}
 }
 
@@ -248,5 +255,81 @@ func TestAIFailureReasonUsesSafeDiagnosticCategories(t *testing.T) {
 		if got := aiFailureReason(tc.err, tc.response); got != tc.want {
 			t.Fatalf("got %q, want %q", got, tc.want)
 		}
+	}
+}
+
+func TestProcessorConflictStopsDurableRetries(t *testing.T) {
+	c := time.Now().UnixNano() % 1000000000000
+	var calls atomic.Int32
+	ai := &mockAIAdapter{callFn: func(context.Context, *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
+		calls.Add(1)
+		return nil, aiService.ErrProcessorConflict
+	}}
+	dispatch := &mockDispatchEngine{dispatchFn: func(context.Context, int64, int64, string, model.BotConfig, bool, string) error { return nil }}
+	svc, _ := testDurableSvc(t, ai, dispatch)
+	client := redis.NewClient(testhelpers.RedisOptions())
+	defer client.Close()
+	ctx := context.Background()
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
+	defer client.Del(ctx, key, key+":lease")
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:quarantine", key)
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:ready", key)
+	if err := svc.Process(ctx, durableEvent(c, "conflict", "message")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() != nil {
+		t.Fatal("turn not quarantined")
+	}
+	time.Sleep(250 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatalf("unexpected calls: %d", calls.Load())
+	}
+}
+
+func TestAmbiguousProcessorOutcomeStopsDurableRetries(t *testing.T) {
+	c := time.Now().UnixNano() % 1000000000000
+	var calls atomic.Int32
+	ai := &mockAIAdapter{callFn: func(context.Context, *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
+		calls.Add(1)
+		return nil, aiService.ErrAmbiguous
+	}}
+	dispatch := &mockDispatchEngine{dispatchFn: func(context.Context, int64, int64, string, model.BotConfig, bool, string) error { return nil }}
+	svc, _ := testDurableSvc(t, ai, dispatch)
+	client := redis.NewClient(testhelpers.RedisOptions())
+	defer client.Close()
+	ctx := context.Background()
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
+	defer client.Del(ctx, key, key+":lease")
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:quarantine", key)
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:ready", key)
+	if err := svc.Process(ctx, durableEvent(c, "conflict", "message")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() != nil {
+		t.Fatal("turn not quarantined")
+	}
+	time.Sleep(250 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatalf("unexpected calls: %d", calls.Load())
 	}
 }

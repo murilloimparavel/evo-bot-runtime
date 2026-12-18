@@ -297,3 +297,34 @@ func TestExpiredLeaseCannotSaveOrComplete(t *testing.T) {
 		t.Fatalf("expired owner completed: %v %v", ok, err)
 	}
 }
+
+func TestQuarantineTurnPreservesPayloadAndRejectsNewEvents(t *testing.T) {
+	r := durableRepo(t)
+	ctx := context.Background()
+	c := time.Now().UnixNano() % 1000000000000
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
+	client := redis.NewClient(testhelpers.RedisOptions())
+	defer client.Close()
+	defer client.Del(ctx, key, key+":lease")
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:ready", key)
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:quarantine", key)
+	if err := r.AcceptEvent(ctx, eventFor(c, "first", "message")); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := r.ClaimTurn(ctx, key, "owner", time.Minute)
+	if err != nil || turn == nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if ok, err := r.QuarantineTurn(ctx, turn, "processor_conflict"); err != nil || !ok {
+		t.Fatalf("quarantine: %v %v", ok, err)
+	}
+	if _, err := client.ZScore(ctx, "bot_runtime:durable:v2:ready", key).Result(); err != redis.Nil {
+		t.Fatalf("still scheduled: %v", err)
+	}
+	if client.Get(ctx, key).Val() == "" {
+		t.Fatal("payload lost")
+	}
+	if err := r.AcceptEvent(ctx, eventFor(c, "second", "new")); !errors.Is(err, repository.ErrTurnQuarantined) {
+		t.Fatalf("expected blocked turn: %v", err)
+	}
+}

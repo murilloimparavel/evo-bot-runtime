@@ -54,7 +54,7 @@ func TestKnowledgeTransportPreservesSignedBodyAcrossRetry(t *testing.T) {
 			t.Error("grant or body binding differs")
 		}
 		if attempts == 1 {
-			w.WriteHeader(http.StatusBadGateway)
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(model.A2AResponse{Result: &model.A2AResult{Artifacts: []model.A2AArtifact{{Parts: []model.A2APart{{Type: "text", Text: "ok"}, {Type: "data", Data: map[string]any{"knowledge_provenance": "synthetic-proof"}}}}}}})

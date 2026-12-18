@@ -17,17 +17,18 @@ import (
 // DurableTurn is the recoverable unit of work. Events remain here until delivery
 // is acknowledged. Credentials are private Redis data, never logged.
 type DurableTurn struct {
-	Key             string               `json:"key"`
-	Revision        int64                `json:"revision"`
-	Token           string               `json:"token,omitempty"`
-	Phase           string               `json:"phase"`
-	Events          []model.MessageEvent `json:"events"`
-	DueAt           int64                `json:"due_at"`
-	Attempts        int                  `json:"attempts"`
-	Content         string               `json:"content,omitempty"`
-	Provenance      string               `json:"provenance,omitempty"`
-	FailureNotified bool                 `json:"failure_notified,omitempty"`
-	TerminalHandoff bool                 `json:"terminal_handoff,omitempty"`
+	Key              string               `json:"key"`
+	Revision         int64                `json:"revision"`
+	Token            string               `json:"token,omitempty"`
+	Phase            string               `json:"phase"`
+	Events           []model.MessageEvent `json:"events"`
+	DueAt            int64                `json:"due_at"`
+	Attempts         int                  `json:"attempts"`
+	Content          string               `json:"content,omitempty"`
+	Provenance       string               `json:"provenance,omitempty"`
+	QuarantineReason string               `json:"quarantine_reason,omitempty"`
+	FailureNotified  bool                 `json:"failure_notified,omitempty"`
+	TerminalHandoff  bool                 `json:"terminal_handoff,omitempty"`
 }
 
 type DurableRepository interface {
@@ -38,6 +39,7 @@ type DurableRepository interface {
 	SaveTurnResult(context.Context, *DurableTurn, string, string, bool) (bool, error)
 	MarkTurnNotified(context.Context, *DurableTurn) error
 	RetryTurn(context.Context, *DurableTurn, time.Duration) error
+	QuarantineTurn(context.Context, *DurableTurn, string) (bool, error)
 	CompleteTurn(context.Context, *DurableTurn) (bool, error)
 	ReleaseTurn(context.Context, *DurableTurn) error
 	CancelTurn(context.Context, int64, int64) error
@@ -198,6 +200,19 @@ func (r *redisPipelineRepository) RetryTurn(ctx context.Context, t *DurableTurn,
  `, []string{t.Key, readyTurnsKey, t.Key + ":lease"}, t.Revision, t.Token, time.Now().Add(delay).UnixMilli()).Result()
 	return err
 }
+
+// QuarantineTurn preserves the payload and receipts while removing it from retries.
+func (r *redisPipelineRepository) QuarantineTurn(ctx context.Context, t *DurableTurn, reason string) (bool, error) {
+	n, err := r.rdb.Eval(ctx, guardTurn+`
+ t.quarantine_reason=ARGV[3]; t.token=''
+ redis.call('SET',KEYS[1],cjson.encode(t))
+ redis.call('ZREM',KEYS[2],KEYS[1])
+ redis.call('ZADD',KEYS[4],ARGV[4],KEYS[1])
+ redis.call('DEL',KEYS[3]); return 1
+ `, []string{t.Key, readyTurnsKey, t.Key + ":lease", quarantineTurnsKey}, t.Revision, t.Token, reason, time.Now().UnixMilli()).Int()
+	return n == 1, err
+}
+
 func (r *redisPipelineRepository) CompleteTurn(ctx context.Context, t *DurableTurn) (bool, error) {
 	n, err := r.rdb.Eval(ctx, guardTurn+`
  redis.call('DEL',KEYS[1]); redis.call('ZREM',KEYS[2],KEYS[1]); return 1
