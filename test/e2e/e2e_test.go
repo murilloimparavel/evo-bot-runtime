@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -542,11 +543,6 @@ func TestE2E_DuplicateConcurrentEvents(t *testing.T) {
 // The panic recovery path is unit-tested but no test has exercised two concurrent
 // live pipelines where one fails and the other must succeed.
 func TestE2E_PipelineIsolation(t *testing.T) {
-	// Pinned through the operator-facing env instead of reaching for the
-	// package constant: it keeps this test out of service's internals and
-	// exercises AI_FAILURE_NOTICE on the way.
-	const pairANotice = "pair-a failure notice"
-	t.Setenv("AI_FAILURE_NOTICE", pairANotice)
 
 	h := newHarness(t)
 	pairAContact, pairAConv := nextPair()
@@ -571,42 +567,21 @@ func TestE2E_PipelineIsolation(t *testing.T) {
 	h.postEvent(t, h.event(pairAContact, pairAConv, "pair-a", 0)).Body.Close()
 	h.postEvent(t, h.event(pairBContact, pairBConv, "pair-b", 0)).Body.Close()
 
-	// CRM-236 changed what pair A does on an AI error: it used to fail SILENTLY
-	// (log + clear state, nothing reaching the chat), and now it sends the
-	// customer a failure notice. So this pair delivers too, and the assertion
-	// "only pair B should deliver" no longer describes intended behaviour.
-	//
-	// What this test is actually about — isolation — is now checked more
-	// strictly than before: each pair must receive ITS OWN message, so a
-	// crossed delivery fails here even though the call count would be right.
-	h.pbServer.waitForNCalls(t, 2, 3*time.Second)
-
-	if n := h.pbServer.callCount(); n != 2 {
-		t.Errorf("postback called %d times, want 2 (pair B's answer + pair A's failure notice)", n)
+	// The ambiguous pair is quarantined while the other pair completes.
+	h.pbServer.waitForCall(t, 3*time.Second)
+	if got := decodePostbackContent(h.pbServer.lastBody()); got != "pair-b response" {
+		t.Fatalf("unexpected response: %q", got)
 	}
-
-	var sawResponse, sawNotice bool
-	for _, body := range h.pbServer.allBodies() {
-		switch content := decodePostbackContent(body); content {
-		case "pair-b response":
-			sawResponse = true
-		case pairANotice:
-			sawNotice = true
-		default:
-			t.Errorf("unexpected postback content %q", content)
-		}
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", pairAContact, pairAConv)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && h.rdb.ZScore(context.Background(), "bot_runtime:durable:v2:quarantine", key).Err() != nil {
+		time.Sleep(20 * time.Millisecond)
 	}
-	if !sawResponse {
-		t.Error("pair B's answer never arrived: pair A's AI error leaked into pair B")
+	if h.rdb.ZScore(context.Background(), "bot_runtime:durable:v2:quarantine", key).Err() != nil || h.rdb.Exists(context.Background(), key).Val() != 1 {
+		t.Fatal("ambiguous pair was not preserved in quarantine")
 	}
-	if !sawNotice {
-		t.Error("pair A got no failure notice: its customer is left in silence (CRM-236)")
-	}
-
-	// Pair A remains durably pending for retry; pair B's success is independent.
-	stateKey := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", pairAContact, pairAConv)
-	if h.rdb.Exists(context.Background(), stateKey).Val() != 1 {
-		t.Error("failed pair A lost recoverable work")
+	if h.pbServer.callCount() != 1 {
+		t.Fatal("unexpected delivery for ambiguous pair")
 	}
 
 }
@@ -809,36 +784,32 @@ func TestE2E_RecoveryAfterRestart(t *testing.T) {
 	}
 }
 
-// Postback failures preserve saved output and retry the same segment identity.
-func TestE2E_PostbackFailure_RetriesSavedResponse(t *testing.T) {
+// A lost postback acknowledgement must preserve the saved response without resending.
+func TestE2E_PostbackFailure_QuarantinesSavedResponse(t *testing.T) {
 	h := newHarness(t)
 	contactID, convID := nextPair()
 	h.aiServer.setHandler(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(a2aResponse("response"))
 	})
-	var attempts atomic.Int32
 	h.pbServer.setHandler(func(w http.ResponseWriter, r *http.Request) {
-		if attempts.Add(1) == 1 {
-			http.Error(w, "temporary failure", http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
+		http.Error(w, "unknown outcome", http.StatusInternalServerError)
 	})
 	h.postEvent(t, h.event(contactID, convID, "msg", 0)).Body.Close()
-	h.pbServer.waitForNCalls(t, 2, 5*time.Second)
-	bodies := h.pbServer.allBodies()
-	var first, second map[string]any
-	if err := json.Unmarshal(bodies[0], &first); err != nil {
-		t.Fatal(err)
+	h.pbServer.waitForCall(t, 3*time.Second)
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", contactID, convID)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && h.rdb.ZScore(context.Background(), "bot_runtime:durable:v2:quarantine", key).Err() != nil {
+		time.Sleep(20 * time.Millisecond)
 	}
-	if err := json.Unmarshal(bodies[1], &second); err != nil {
-		t.Fatal(err)
+	if h.rdb.ZScore(context.Background(), "bot_runtime:durable:v2:quarantine", key).Err() != nil {
+		t.Fatal("not quarantined")
 	}
-	if first["runtime_delivery_id"] == "" || first["runtime_delivery_id"] != second["runtime_delivery_id"] {
-		t.Fatal("retry changed delivery identity")
+	if !strings.Contains(h.rdb.Get(context.Background(), key).Val(), "response") {
+		t.Fatal("saved response lost")
 	}
-	if n := h.aiServer.calls.Load(); n != 1 {
-		t.Fatalf("AI regenerated on postback retry: %d", n)
+	time.Sleep(300 * time.Millisecond)
+	if h.pbServer.callCount() != 1 || h.aiServer.calls.Load() != 1 {
+		t.Fatal("ambiguous delivery was retried")
 	}
 }
