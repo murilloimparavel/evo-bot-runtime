@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -62,8 +64,14 @@ func (h *Handler) handleEvent(c *gin.Context) {
 	// permits the CRM outbox to retry the original message ID safely.
 	if err := h.svc.Process(c.Request.Context(), &event); err != nil {
 		if errors.Is(err, repository.ErrLegacyTurnPending) || errors.Is(err, repository.ErrTurnQuarantined) {
-			slog.Warn("pipeline.event.reconciliation_required", "conversation_id", event.ConversationID, "reason", err.Error())
-			c.JSON(http.StatusConflict, gin.H{"error": "conversation requires reconciliation", "code": "ERR_TURN_BLOCKED"})
+			reason := "turn_quarantined"
+			if errors.Is(err, repository.ErrLegacyTurnPending) {
+				reason = "legacy_pending"
+			}
+			digest := sha256.Sum256([]byte(event.MessageID))
+			sourceRef := hex.EncodeToString(digest[:12])
+			slog.Warn("sofia.blocked", "event", "sofia.blocked", "status", http.StatusConflict, "reason", reason, "source_ref", sourceRef)
+			c.JSON(http.StatusConflict, gin.H{"error": "conversation requires reconciliation", "code": "ERR_TURN_BLOCKED", "reason": reason})
 			return
 		}
 		slog.Error("pipeline.event.persist_failed", "contact_id", event.ContactID, "conversation_id", event.ConversationID)

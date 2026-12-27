@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +29,12 @@ var ErrProcessorConflict = errors.New("processor session requires reconciliation
 
 // ErrAmbiguous means the remote operation may have completed.
 var ErrAmbiguous = errors.New("processor outcome requires reconciliation")
+
+// ErrProcessorUnauthorized marks a terminal authentication rejection.
+var ErrProcessorUnauthorized = errors.New("processor authentication rejected")
+
+// ErrProcessorPermanent marks a response that must not be retried.
+var ErrProcessorPermanent = errors.New("processor request rejected")
 
 // maxResponseBytes caps the AI Processor response body to prevent OOM on oversized payloads.
 const maxResponseBytes = 1 << 20 // 1 MiB
@@ -82,11 +90,8 @@ type aiAdapter struct {
 // NewAIAdapter constructs the adapter. Returns interface (GEAR R03).
 // The AI Processor URL comes from each event's outgoing_url field.
 //
-// EVO-2167: maxRetries is the number of retries AFTER the first attempt; the call
-// is retried on transient failures (5xx/429/network errors) with exponential
-// backoff + jitter, so a momentary processor blip does not drop the customer's
-// reply. Permanent failures (4xx), timeouts and pipeline cancellation are not
-// retried. retryBaseMs is the base backoff in milliseconds.
+// maxRetries excludes the first attempt. Only explicit pre-execution busy,
+// in-progress and rate-limit responses permit a retry with the same identity.
 func NewAIAdapter(timeoutSecs, maxRetries, retryBaseMs int) AIAdapter {
 	if maxRetries < 0 {
 		maxRetries = 0
@@ -196,8 +201,7 @@ func (a *aiAdapter) Call(ctx context.Context, req *model.A2ARequest) (*model.Nor
 		if attempt > 0 {
 			delay := a.backoffDelay(attempt)
 			slog.Warn("pipeline.ai.retry",
-				"contact_id", req.ContactID,
-				"conversation_id", req.ConversationID,
+				"batch_ref", batchLogRef(req.MessageID),
 				"attempt", attempt,
 				"max_retries", a.maxRetries,
 				"delay_ms", delay.Milliseconds(),
@@ -221,10 +225,7 @@ func (a *aiAdapter) Call(ctx context.Context, req *model.A2ARequest) (*model.Nor
 	return nil, lastErr
 }
 
-// doOnce performs a single AI Processor call with a per-attempt timeout. The bool
-// return reports whether the error is transient (worth retrying): network errors
-// and 5xx/429 statuses are retryable; timeouts, pipeline cancellation, 4xx and
-// decode errors are not.
+// doOnce returns whether a bounded retry is safe.
 func (a *aiAdapter) doOnce(
 	ctx context.Context,
 	url string,
@@ -259,8 +260,7 @@ func (a *aiAdapter) doOnce(
 		}
 		if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
 			slog.Warn("pipeline.ai.http.timeout",
-				"contact_id", req.ContactID,
-				"conversation_id", req.ConversationID,
+				"batch_ref", batchLogRef(req.MessageID),
 				"timeout_secs", a.timeoutSecs,
 			)
 			return nil, false, fmt.Errorf("%w: %w", ErrAmbiguous, brtErrors.ErrAITimeout)
@@ -275,15 +275,33 @@ func (a *aiAdapter) doOnce(
 		// Retry only that explicit 409; payload conflicts and expired claims remain
 		// permanent so the runtime cannot accidentally repeat side effects.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if resp.StatusCode == 500 || resp.StatusCode == 502 || resp.StatusCode == 504 {
+		busyConflict := resp.StatusCode == http.StatusConflict && processorInProgress(body)
+		busyUnavailable := resp.StatusCode == http.StatusServiceUnavailable && processorSessionBusy(body)
+
+		reason := "processor_http_permanent"
+		if resp.StatusCode == http.StatusUnauthorized {
+			reason = "processor_unauthorized"
+		} else if busyConflict || busyUnavailable {
+			reason = "processor_session_busy"
+		} else if resp.StatusCode == http.StatusTooManyRequests {
+			reason = "processor_rate_limited"
+		} else if resp.StatusCode >= 500 {
+			reason = "processor_outcome_unknown"
+		}
+		slog.Warn("sofia.runtime", "event", "sofia.runtime", "status", resp.StatusCode, "reason", reason, "batch_ref", batchLogRef(req.MessageID))
+		if resp.StatusCode >= 500 && !busyUnavailable && resp.StatusCode != http.StatusTooManyRequests {
 			return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrAmbiguous)
 		}
-		retryable := isRetryableStatus(resp.StatusCode) ||
-			(resp.StatusCode == http.StatusConflict && bytes.Contains(body, []byte("Request already in progress")))
 		if resp.StatusCode == http.StatusConflict {
-			return nil, retryable, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorConflict)
+			return nil, busyConflict, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorConflict)
 		}
-		return nil, retryable, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor", resp.StatusCode)
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorUnauthorized)
+		}
+		if busyUnavailable || resp.StatusCode == http.StatusTooManyRequests {
+			return nil, true, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor", resp.StatusCode)
+		}
+		return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorPermanent)
 	}
 
 	var a2aResp model.A2AResponse
@@ -299,28 +317,38 @@ func (a *aiAdapter) doOnce(
 	}
 
 	slog.Info("pipeline.ai.http.completed",
-		"contact_id", req.ContactID,
-		"conversation_id", req.ConversationID,
+		"batch_ref", batchLogRef(req.MessageID),
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
 
 	return &model.NormalizedResponse{Content: content, TerminalHandoff: terminalHandoff, KnowledgeProvenance: proof}, false, nil
 }
 
-// isRetryableStatus reports whether an HTTP status from the AI Processor is a
-// transient failure worth retrying. 4xx (bad key/request) are permanent — after
-// EVO-2166 an infra error surfaces as 503, not 401, so retrying 5xx covers the
-// transient auth/infra case without retrying genuine 401s.
-func isRetryableStatus(code int) bool {
-	switch code {
-	case http.StatusTooManyRequests, // 429
-		http.StatusInternalServerError, // 500
-		http.StatusBadGateway,          // 502
-		http.StatusServiceUnavailable,  // 503
-		http.StatusGatewayTimeout:      // 504
-		return true
+func processorInProgress(body []byte) bool {
+	var envelope struct {
+		Error struct {
+			Details struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			} `json:"details"`
+		} `json:"error"`
 	}
-	return false
+	return json.Unmarshal(body, &envelope) == nil && envelope.Error.Details.Error.Message == "Request already in progress"
+}
+
+// processorSessionBusy accepts only the Processor's explicit legacy error.message
+// envelope. The Processor emits this before execution starts and releases its claim.
+func processorSessionBusy(body []byte) bool {
+	var envelope struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return false
+	}
+	return envelope.Error.Message == "Session is being processed; retry later"
 }
 
 // backoffDelay returns the exponential backoff for the given attempt (1-based)
@@ -410,8 +438,7 @@ func (a *aiAdapter) buildFileParts(ctx context.Context, req *model.A2ARequest) [
 		}
 		if err := checkMediaURL(att.URL, hosts); err != nil {
 			slog.Warn("pipeline.ai.attachment.blocked_url",
-				"contact_id", req.ContactID,
-				"conversation_id", req.ConversationID,
+				"batch_ref", batchLogRef(req.MessageID),
 				"file_type", att.FileType,
 				"error", err,
 				"hint", "add the host to "+mediaHostAllowlistEnv,
@@ -420,8 +447,7 @@ func (a *aiAdapter) buildFileParts(ctx context.Context, req *model.A2ARequest) [
 		}
 		if budgetCtx.Err() != nil {
 			slog.Warn("pipeline.ai.attachment.budget_exhausted",
-				"contact_id", req.ContactID,
-				"conversation_id", req.ConversationID,
+				"batch_ref", batchLogRef(req.MessageID),
 				"limit", "time",
 				"forwarded", len(parts),
 				"dropped", len(req.Attachments)-i,
@@ -431,8 +457,7 @@ func (a *aiAdapter) buildFileParts(ctx context.Context, req *model.A2ARequest) [
 		limit := min(maxAttachmentBytes, remaining)
 		if limit <= 0 {
 			slog.Warn("pipeline.ai.attachment.budget_exhausted",
-				"contact_id", req.ContactID,
-				"conversation_id", req.ConversationID,
+				"batch_ref", batchLogRef(req.MessageID),
 				"limit", "bytes",
 				"forwarded", len(parts),
 				"dropped", len(req.Attachments)-i,
@@ -444,8 +469,7 @@ func (a *aiAdapter) buildFileParts(ctx context.Context, req *model.A2ARequest) [
 			// Status separates the common 404-from-an-expired-signed-link case from
 			// an unreachable host; they logged identically before.
 			slog.Warn("pipeline.ai.attachment.download_failed",
-				"contact_id", req.ContactID,
-				"conversation_id", req.ConversationID,
+				"batch_ref", batchLogRef(req.MessageID),
 				"file_type", att.FileType,
 				"status", statusOf(err),
 				"error", err,
@@ -455,8 +479,7 @@ func (a *aiAdapter) buildFileParts(ctx context.Context, req *model.A2ARequest) [
 		mimeType, ok := resolveMimeType(att, respContentType)
 		if !ok {
 			slog.Warn("pipeline.ai.attachment.skipped_not_media",
-				"contact_id", req.ContactID,
-				"conversation_id", req.ConversationID,
+				"batch_ref", batchLogRef(req.MessageID),
 				"file_type", att.FileType,
 				"declared_content_type", att.ContentType,
 				"response_content_type", respContentType,
@@ -473,8 +496,7 @@ func (a *aiAdapter) buildFileParts(ctx context.Context, req *model.A2ARequest) [
 			},
 		})
 		slog.Info("pipeline.ai.attachment.forwarded",
-			"contact_id", req.ContactID,
-			"conversation_id", req.ConversationID,
+			"batch_ref", batchLogRef(req.MessageID),
 			"file_type", att.FileType,
 			"mime_type", mimeType,
 			"bytes", len(data),
@@ -722,4 +744,9 @@ func responseProvenance(resp *model.A2AResponse) string {
 		}
 	}
 	return ""
+}
+
+func batchLogRef(messageID string) string {
+	digest := sha256.Sum256([]byte(messageID))
+	return hex.EncodeToString(digest[:12])
 }

@@ -55,6 +55,7 @@ func TestKnowledgeTransportPreservesSignedBodyAcrossRetry(t *testing.T) {
 		}
 		if attempts == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"message":"Session is being processed; retry later"}}`)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(model.A2AResponse{Result: &model.A2AResult{Artifacts: []model.A2AArtifact{{Parts: []model.A2APart{{Type: "text", Text: "ok"}, {Type: "data", Data: map[string]any{"knowledge_provenance": "synthetic-proof"}}}}}}})

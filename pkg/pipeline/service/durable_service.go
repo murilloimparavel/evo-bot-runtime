@@ -178,7 +178,10 @@ func (s *durableService) run(t *repository.DurableTurn) {
 	sortedIDs := append([]string(nil), ids...)
 	sort.Strings(sortedIDs)
 	batchID := stableMessageID(sortedIDs)
-	slog.Info("pipeline.turn.started", "conversation_id", last.ConversationID, "revision", t.Revision, "source_message_ids", ids, "phase", t.Phase)
+	batchRef := telemetryRef(batchID)
+	for _, sourceID := range ids {
+		slog.Info("pipeline.turn.started", "event", "sofia.turn", "reason", "started", "batch_ref", batchRef, "source_ref", telemetryRef(sourceID), "revision", t.Revision, "attempt", t.Attempts)
+	}
 	if t.Phase != "dispatch" {
 		response, err := s.ai.Call(ctx, &aiModel.A2ARequest{OutgoingURL: last.OutgoingURL, ContactID: last.ContactID, ConversationID: last.ConversationID, MessageID: batchID, SourceMessageIDs: ids, AgentBotID: last.AgentBotID, ApiKey: last.ApiKey, Message: strings.Join(texts, "\n\n"), Metadata: last.Metadata, Attachments: atts})
 		if err != nil || response == nil || !validAIResponse(response.Content) {
@@ -190,7 +193,15 @@ func (s *durableService) run(t *repository.DurableTurn) {
 				s.quarantine(t, "processor_conflict")
 				return
 			}
-			slog.Warn("pipeline.turn.ai_failed", "conversation_id", last.ConversationID, "revision", t.Revision, "reason", aiFailureReason(err, response))
+			if errors.Is(err, aiIface.ErrProcessorUnauthorized) {
+				s.quarantine(t, "processor_unauthorized")
+				return
+			}
+			if errors.Is(err, aiIface.ErrProcessorPermanent) {
+				s.quarantine(t, "processor_http_permanent")
+				return
+			}
+			slog.Warn("pipeline.turn.ai_failed", "batch_ref", batchRef, "revision", t.Revision, "reason", aiFailureReason(err, response))
 			s.failureNotice(ctx, t, last, batchID)
 			s.retry(t)
 			return
@@ -200,7 +211,7 @@ func (s *durableService) run(t *repository.DurableTurn) {
 		ok, err := s.repo.SaveTurnResult(c, t, content, response.KnowledgeProvenance, response.TerminalHandoff)
 		done()
 		if err != nil {
-			slog.Error("pipeline.turn.result_save_failed", "conversation_id", last.ConversationID, "revision", t.Revision)
+			slog.Error("pipeline.turn.result_save_failed", "batch_ref", batchRef, "revision", t.Revision)
 			s.quarantine(t, "result_save_unknown")
 			return
 		}
@@ -227,7 +238,7 @@ func (s *durableService) run(t *repository.DurableTurn) {
 	}
 	if err := s.dispatch.Dispatch(dispatchCtx, last.ContactID, last.ConversationID, t.Content, last.BotConfig, t.TerminalHandoff, last.PostbackURL); err != nil {
 		if errors.Is(err, dispatchIface.ErrStaleTurn) {
-			slog.Info("pipeline.turn.stale_handoff_discarded", "conversation_id", last.ConversationID, "revision", t.Revision)
+			slog.Info("pipeline.turn.stale_handoff_discarded", "batch_ref", batchRef, "revision", t.Revision)
 			c, done := cleanupCtx()
 			_, completeErr := s.repo.CompleteTurn(c, t)
 			done()
@@ -236,7 +247,7 @@ func (s *durableService) run(t *repository.DurableTurn) {
 			}
 			return
 		}
-		slog.Warn("pipeline.turn.dispatch_failed", "conversation_id", last.ConversationID, "revision", t.Revision, "attempt", t.Attempts)
+		slog.Warn("pipeline.turn.dispatch_failed", "batch_ref", batchRef, "revision", t.Revision, "attempt", t.Attempts)
 		s.quarantine(t, "dispatch_outcome_unknown")
 		return
 	}
@@ -248,7 +259,7 @@ func (s *durableService) run(t *repository.DurableTurn) {
 		return
 	}
 	if ok {
-		slog.Info("pipeline.turn.completed", "conversation_id", last.ConversationID, "revision", t.Revision, "source_message_ids", ids)
+		slog.Info("pipeline.turn.completed", "event", "sofia.turn", "reason", "completed", "batch_ref", batchRef, "revision", t.Revision)
 	}
 }
 
@@ -299,7 +310,8 @@ func (s *durableService) quarantine(t *repository.DurableTurn, reason string) {
 		return
 	}
 	if ok {
-		slog.Warn("pipeline.turn.reconciliation_required", "revision", t.Revision, "reason", reason)
+		batchRef := turnBatchRef(t)
+		slog.Warn("sofia.quarantine", "event", "sofia.quarantine", "reason", reason, "batch_ref", batchRef)
 	}
 }
 
@@ -357,4 +369,21 @@ func (s *durableService) failureNotice(ctx context.Context, t *repository.Durabl
 	c, done := cleanupCtx()
 	defer done()
 	_ = s.repo.MarkTurnNotified(c, t)
+}
+
+func turnBatchRef(t *repository.DurableTurn) string {
+	if t == nil || len(t.Events) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(t.Events))
+	for _, event := range t.Events {
+		ids = append(ids, event.MessageID)
+	}
+	sort.Strings(ids)
+	return telemetryRef(stableMessageID(ids))
+}
+
+func telemetryRef(id string) string {
+	digest := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(digest[:12])
 }

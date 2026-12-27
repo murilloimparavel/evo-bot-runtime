@@ -365,6 +365,13 @@ func TestHandleEvent_BlockedConversationHasSpecificResponse(t *testing.T) {
 		if w.Code != http.StatusConflict || !bytes.Contains(w.Body.Bytes(), []byte("ERR_TURN_BLOCKED")) {
 			t.Fatalf("unexpected response: %d %s", w.Code, w.Body.String())
 		}
+		wantReason := "turn_quarantined"
+		if errors.Is(cause, repository.ErrLegacyTurnPending) {
+			wantReason = "legacy_pending"
+		}
+		if !bytes.Contains(w.Body.Bytes(), []byte(`"reason":"`+wantReason+`"`)) {
+			t.Fatalf("missing reason %q: %s", wantReason, w.Body.String())
+		}
 	}
 }
 

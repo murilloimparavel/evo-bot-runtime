@@ -259,40 +259,44 @@ func TestAIFailureReasonUsesSafeDiagnosticCategories(t *testing.T) {
 }
 
 func TestProcessorConflictStopsDurableRetries(t *testing.T) {
-	c := time.Now().UnixNano() % 1000000000000
-	var calls atomic.Int32
-	ai := &mockAIAdapter{callFn: func(context.Context, *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
-		calls.Add(1)
-		return nil, aiService.ErrProcessorConflict
-	}}
-	dispatch := &mockDispatchEngine{dispatchFn: func(context.Context, int64, int64, string, model.BotConfig, bool, string) error { return nil }}
-	svc, _ := testDurableSvc(t, ai, dispatch)
-	client := redis.NewClient(testhelpers.RedisOptions())
-	defer client.Close()
-	ctx := context.Background()
-	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
-	defer client.Del(ctx, key, key+":lease")
-	defer client.ZRem(ctx, "bot_runtime:durable:v2:quarantine", key)
-	defer client.ZRem(ctx, "bot_runtime:durable:v2:ready", key)
-	if err := svc.Process(ctx, durableEvent(c, "conflict", "message")); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Start(); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() != nil {
-		t.Fatal("turn not quarantined")
-	}
-	time.Sleep(250 * time.Millisecond)
-	if calls.Load() != 1 {
-		t.Fatalf("unexpected calls: %d", calls.Load())
+	for _, cause := range []error{aiService.ErrProcessorConflict, aiService.ErrProcessorUnauthorized, aiService.ErrProcessorPermanent} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			c := time.Now().UnixNano() % 1000000000000
+			var calls atomic.Int32
+			ai := &mockAIAdapter{callFn: func(context.Context, *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
+				calls.Add(1)
+				return nil, cause
+			}}
+			dispatch := &mockDispatchEngine{dispatchFn: func(context.Context, int64, int64, string, model.BotConfig, bool, string) error { return nil }}
+			svc, _ := testDurableSvc(t, ai, dispatch)
+			client := redis.NewClient(testhelpers.RedisOptions())
+			defer client.Close()
+			ctx := context.Background()
+			key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
+			defer client.Del(ctx, key, key+":lease")
+			defer client.ZRem(ctx, "bot_runtime:durable:v2:quarantine", key)
+			defer client.ZRem(ctx, "bot_runtime:durable:v2:ready", key)
+			if err := svc.Process(ctx, durableEvent(c, "conflict", "message")); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Start(); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if client.ZScore(ctx, "bot_runtime:durable:v2:quarantine", key).Err() != nil {
+				t.Fatal("turn not quarantined")
+			}
+			time.Sleep(250 * time.Millisecond)
+			if calls.Load() != 1 {
+				t.Fatalf("unexpected calls: %d", calls.Load())
+			}
+		})
 	}
 }
 

@@ -1,9 +1,6 @@
 package service_test
 
-// EVO-2167: the AI Processor call must retry transient failures (5xx/429/network)
-// so a momentary blip does not leave the customer without a reply, while NOT
-// retrying permanent failures (4xx).
-
+// Retry only explicit, safe transient responses.
 import (
 	"context"
 	"encoding/json"
@@ -91,7 +88,8 @@ func TestCall_RetriesOn503ThenSucceeds(t *testing.T) {
 	var calls int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&calls, 1) == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable) // 503 -> transient
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"Session is being processed; retry later"}}`)) // explicit pre-execution session busy
 			return
 		}
 		writeOK(w)
@@ -198,5 +196,38 @@ func TestCall_TimeoutIsNotRetried(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Errorf("server calls = %d, want 1 (per-attempt timeout must NOT be retried)", got)
+	}
+}
+
+func TestCall_DoesNotRetry503WithoutSessionBusyReason(t *testing.T) {
+	var calls int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"temporarily unavailable"}`))
+	}))
+	defer server.Close()
+	adapter := aiService.NewAIAdapter(30, 3, 1)
+	if _, err := adapter.Call(context.Background(), retryReq(server.URL)); !errors.Is(err, aiService.ErrAmbiguous) {
+		t.Fatalf("expected ambiguous 503 outcome, got %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("server calls = %d, want 1", got)
+	}
+}
+
+func TestCall_401IsTerminalUnauthorized(t *testing.T) {
+	var calls int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	adapter := aiService.NewAIAdapter(30, 3, 1)
+	if _, err := adapter.Call(context.Background(), retryReq(server.URL)); !errors.Is(err, aiService.ErrProcessorUnauthorized) {
+		t.Fatalf("expected terminal unauthorized error, got %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("server calls = %d, want 1", got)
 	}
 }
