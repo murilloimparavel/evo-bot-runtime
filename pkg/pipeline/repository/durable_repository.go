@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/EvolutionAPI/evo-bot-runtime/pkg/pipeline/model"
@@ -51,6 +53,87 @@ const quarantineTurnsKey = "bot_runtime:durable:v2:quarantine"
 // ErrLegacyTurnPending prevents new work from bypassing an unreconciled v1 turn.
 var ErrLegacyTurnPending = errors.New("legacy durable turn requires reconciliation")
 var ErrTurnQuarantined = errors.New("durable turn requires quarantine review")
+var ErrReviewPreconditionFailed = errors.New("turn review precondition failed")
+
+// QuarantineReviewer is an intentionally separate administrative capability.
+type QuarantineReviewer interface {
+	ReviewQuarantinedTurn(context.Context, string, string, bool) (string, error)
+}
+
+var reviewableTurnKey = regexp.MustCompile(`^bot_runtime:durable:(v2:)?[0-9]+:[0-9]+$`)
+
+// ReviewQuarantinedTurn previews (apply=false) or atomically archives a blocked
+// v2 or legacy turn. expectedRaw is an exact compare-and-set precondition. The
+// operation deliberately leaves receipt keys untouched so archived message IDs
+// remain deduplicated after later events are accepted.
+func (r *redisPipelineRepository) ReviewQuarantinedTurn(ctx context.Context, key, expectedRaw string, apply bool) (string, error) {
+	if !reviewableTurnKey.MatchString(key) {
+		return "", ErrReviewPreconditionFailed
+	}
+	digest := sha256.Sum256([]byte(key + "\x00" + expectedRaw))
+	archive := "bot_runtime:durable:reviewed:" + hex.EncodeToString(digest[:])
+	legacy := !strings.HasPrefix(key, "bot_runtime:durable:v2:")
+	v2Key := key
+	if legacy {
+		v2Key = strings.Replace(key, "bot_runtime:durable:", "bot_runtime:durable:v2:", 1)
+	}
+	ready := readyTurnsKey
+	if legacy {
+		ready = "bot_runtime:durable:ready"
+	}
+	keys := []string{key, key + ":lease", quarantineTurnsKey, archive, ready}
+	var stored struct {
+		Events []json.RawMessage `json:"events"`
+	}
+	if json.Unmarshal([]byte(expectedRaw), &stored) != nil || len(stored.Events) == 0 {
+		return "", ErrReviewPreconditionFailed
+	}
+	for _, raw := range stored.Events {
+		if raw[0] == '"' {
+			var encoded string
+			if json.Unmarshal(raw, &encoded) != nil {
+				return "", ErrReviewPreconditionFailed
+			}
+			raw = []byte(encoded)
+		}
+		var e model.MessageEvent
+		if json.Unmarshal(raw, &e) != nil || e.AgentBotID == "" || e.MessageID == "" || e.ContactID <= 0 || e.ConversationID <= 0 ||
+			durableKey(e.ContactID, e.ConversationID) != v2Key {
+			return "", ErrReviewPreconditionFailed
+		}
+		receipt := sha256.Sum256([]byte(e.AgentBotID + "\x00" + e.MessageID))
+		keys = append(keys, key+":receipt:"+hex.EncodeToString(receipt[:]))
+	}
+	const check = `
+if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+if redis.call('EXISTS',KEYS[2],KEYS[4])~=0 then return 0 end
+if ARGV[2]=='0' and not redis.call('ZSCORE',KEYS[3],KEYS[1]) then return 0 end
+redis.call('ZSCORE',KEYS[5],KEYS[1])
+for i=6,#KEYS do
+  if redis.call('PTTL',KEYS[i])~=-1 then return 0 end
+end
+`
+	const commit = `
+redis.call('RENAME',KEYS[1],KEYS[4])
+redis.call('PERSIST',KEYS[4])
+if ARGV[2]=='0' then redis.call('ZREM',KEYS[3],KEYS[1]) end
+redis.call('ZREM',KEYS[5],KEYS[1])
+return 1`
+	var result *redis.Cmd
+	if apply {
+		result = r.rdb.Eval(ctx, check+commit, keys, expectedRaw, legacy)
+	} else {
+		result = r.rdb.EvalRO(ctx, check+"return 1", keys, expectedRaw, legacy)
+	}
+	ok, err := result.Int()
+	if err != nil {
+		return "", err
+	}
+	if ok != 1 {
+		return "", ErrReviewPreconditionFailed
+	}
+	return archive, nil
+}
 
 func durableKey(contactID, conversationID int64) string {
 	return fmt.Sprintf("bot_runtime:durable:v2:%d:%d", contactID, conversationID)

@@ -233,12 +233,12 @@ func (s *durableService) run(t *repository.DurableTurn) {
 		}
 		return nil
 	})
-	if t.TerminalHandoff {
-		dispatchCtx = dispatchIface.WithSourceMessages(dispatchCtx, ids, last.AgentBotID)
-	}
+	// The CRM uses these source IDs to reject delivery after a newer customer
+	// turn supersedes this response. Include them for ordinary replies too.
+	dispatchCtx = dispatchIface.WithSourceMessages(dispatchCtx, ids, last.AgentBotID)
 	if err := s.dispatch.Dispatch(dispatchCtx, last.ContactID, last.ConversationID, t.Content, last.BotConfig, t.TerminalHandoff, last.PostbackURL); err != nil {
 		if errors.Is(err, dispatchIface.ErrStaleTurn) {
-			slog.Info("pipeline.turn.stale_handoff_discarded", "batch_ref", batchRef, "revision", t.Revision)
+			slog.Info("pipeline.turn.stale_response_discarded", "batch_ref", batchRef, "revision", t.Revision)
 			c, done := cleanupCtx()
 			_, completeErr := s.repo.CompleteTurn(c, t)
 			done()
@@ -363,6 +363,11 @@ func (s *durableService) failureNotice(ctx context.Context, t *repository.Durabl
 		}
 		return nil
 	})
+	ids := make([]string, 0, len(t.Events))
+	for _, event := range t.Events {
+		ids = append(ids, event.MessageID)
+	}
+	noticeContext = dispatchIface.WithSourceMessages(noticeContext, ids, e.AgentBotID)
 	if err := s.dispatch.Dispatch(noticeContext, e.ContactID, e.ConversationID, notice, e.BotConfig, false, e.PostbackURL); err != nil {
 		return
 	}

@@ -2,6 +2,7 @@ package repository_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -326,5 +327,121 @@ func TestQuarantineTurnPreservesPayloadAndRejectsNewEvents(t *testing.T) {
 	}
 	if err := r.AcceptEvent(ctx, eventFor(c, "second", "new")); !errors.Is(err, repository.ErrTurnQuarantined) {
 		t.Fatalf("expected blocked turn: %v", err)
+	}
+}
+
+func TestReviewQuarantineDefaultsToPreviewAndArchivesWithoutLosingDedup(t *testing.T) {
+	r := durableRepo(t)
+	reviewer := r.(repository.QuarantineReviewer)
+	ctx := context.Background()
+	c := time.Now().UnixNano() % 1000000000000
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
+	client := redis.NewClient(testhelpers.RedisOptions())
+	defer client.Close()
+	defer client.Del(ctx, key, key+":lease")
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:ready", key)
+	defer client.ZRem(ctx, "bot_runtime:durable:v2:quarantine", key)
+	first := eventFor(c, "review-old", "kept old")
+	if err := r.AcceptEvent(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := r.ClaimTurn(ctx, key, "review-owner", time.Minute)
+	if err != nil || turn == nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if ok, err := r.QuarantineTurn(ctx, turn, "manual_review"); err != nil || !ok {
+		t.Fatalf("quarantine: %v %v", ok, err)
+	}
+	raw := client.Get(ctx, key).Val()
+	archive, err := reviewer.ReviewQuarantinedTurn(ctx, key, raw, false)
+	if err != nil || archive == "" {
+		t.Fatalf("preview: %q %v", archive, err)
+	}
+	if client.Get(ctx, key).Val() != raw || client.Exists(ctx, archive).Val() != 0 {
+		t.Fatal("preview changed data")
+	}
+	if _, err := reviewer.ReviewQuarantinedTurn(ctx, key, "stale", true); !errors.Is(err, repository.ErrReviewPreconditionFailed) {
+		t.Fatalf("stale CAS accepted: %v", err)
+	}
+	client.Set(ctx, key+":lease", "busy", time.Minute)
+	if _, err := reviewer.ReviewQuarantinedTurn(ctx, key, raw, true); !errors.Is(err, repository.ErrReviewPreconditionFailed) {
+		t.Fatal("active owner ignored")
+	}
+	client.Del(ctx, key+":lease")
+	client.Set(ctx, key, raw+" ", 0)
+	if _, err := reviewer.ReviewQuarantinedTurn(ctx, key, raw, true); !errors.Is(err, repository.ErrReviewPreconditionFailed) {
+		t.Fatal("updated state was archived")
+	}
+	client.Set(ctx, key, raw, 0)
+	gotArchive, err := reviewer.ReviewQuarantinedTurn(ctx, key, raw, true)
+	if err != nil || gotArchive != archive {
+		t.Fatalf("apply: %q %v", gotArchive, err)
+	}
+	if client.Get(ctx, archive).Val() != raw || client.Exists(ctx, key).Val() != 0 {
+		t.Fatal("archive did not preserve turn")
+	}
+	if err := r.AcceptEvent(ctx, first); err != nil {
+		t.Fatalf("old receipt was not deduplicated: %v", err)
+	}
+	if err := r.AcceptEvent(ctx, eventFor(c, "review-new", "future event")); err != nil {
+		t.Fatalf("new event blocked: %v", err)
+	}
+	newTurn, err := r.ClaimTurn(ctx, key, "new-owner", time.Second)
+	if err != nil || newTurn == nil {
+		t.Fatalf("future turn: %v", err)
+	}
+	if len(newTurn.Events) != 1 || newTurn.Events[0].MessageID != "review-new" {
+		t.Fatalf("old event replayed or lost: %#v", newTurn.Events)
+	}
+	if err := client.Del(ctx, archive).Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReviewLegacyTurnAllowsFutureEventsAfterArchive(t *testing.T) {
+	r := durableRepo(t)
+	reviewer := r.(repository.QuarantineReviewer)
+	ctx := context.Background()
+	c := time.Now().UnixNano() % 1000000000000
+	key := fmt.Sprintf("bot_runtime:durable:%d:%d", c, c)
+	client := redis.NewClient(testhelpers.RedisOptions())
+	defer client.Close()
+	defer client.Del(ctx, key, fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c))
+	old := eventFor(c, "legacy-old", "synthetic")
+	data, _ := json.Marshal(map[string]any{"events": []*model.MessageEvent{old}})
+	raw := string(data)
+	receipt := fmt.Sprintf("%s:receipt:%x", key, sha256.Sum256([]byte(old.AgentBotID+"\x00"+old.MessageID)))
+	defer client.Del(ctx, receipt)
+	const ready = "bot_runtime:durable:ready"
+	client.ZAdd(ctx, ready, redis.Z{Member: key, Score: 1})
+	defer client.ZRem(ctx, ready, key)
+	if err := client.Set(ctx, key, raw, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reviewer.ReviewQuarantinedTurn(ctx, key, raw, false); !errors.Is(err, repository.ErrReviewPreconditionFailed) {
+		t.Fatal("missing receipt was accepted")
+	}
+	client.Set(ctx, receipt, "1", 0)
+	archive, err := reviewer.ReviewQuarantinedTurn(ctx, key, raw, false)
+	if err != nil || archive == "" {
+		t.Fatalf("preview: %q %v", archive, err)
+	}
+	if _, err := reviewer.ReviewQuarantinedTurn(ctx, key, raw, true); err != nil {
+		t.Fatal(err)
+	}
+	if client.ZScore(ctx, ready, key).Err() != redis.Nil {
+		t.Fatal("legacy queue member retained")
+	}
+	if !errors.Is(r.AcceptEvent(ctx, old), repository.ErrLegacyTurnPending) {
+		t.Fatal("old legacy event accepted")
+	}
+	if client.Get(ctx, archive).Val() != raw {
+		t.Fatal("legacy payload not archived")
+	}
+	if err := r.AcceptEvent(ctx, eventFor(c, "legacy-future", "new event")); err != nil {
+		t.Fatalf("future event blocked: %v", err)
+	}
+	if err := client.Del(ctx, archive).Err(); err != nil {
+		t.Fatal(err)
 	}
 }
