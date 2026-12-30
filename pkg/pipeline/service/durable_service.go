@@ -208,7 +208,14 @@ func (s *durableService) run(t *repository.DurableTurn) {
 				s.quarantine(t, "processor_outcome_unknown")
 				return
 			}
-			if errors.Is(err, aiIface.ErrProcessorConflict) {
+			// The processor explicitly owns this same ID. Wait without sending
+			// an outage notice. Payload conflicts and expired claims remain terminal.
+			if errors.Is(err, aiIface.ErrProcessorInProgress) && t.Attempts < 3 {
+				slog.Info("sofia.processor_wait", "batch_ref", batchRef, "attempt", t.Attempts)
+				s.retry(t)
+				return
+			}
+			if errors.Is(err, aiIface.ErrProcessorConflict) || errors.Is(err, aiIface.ErrProcessorInProgress) {
 				s.quarantine(t, "processor_conflict")
 				return
 			}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -206,9 +207,33 @@ func (d *dispatchEngineImpl) sendPart(ctx context.Context, postbackURL, content 
 		return fmt.Errorf("marshal: %w", err)
 	}
 
+	// Reconcile only with the CRM's transactional, per-segment receipt.
+	// Never retry an unguarded webhook or repeat the model/earlier segments.
+	transient, err := d.postPart(ctx, postbackURL, body)
+	if !transient || deliveryID == "" || info.guard == nil || len(info.sourceMessageIDs) == 0 || info.sourceAgentBotID == "" || d.secret == "" {
+		return err
+	}
+	target, parseErr := url.Parse(postbackURL)
+	if parseErr != nil || !strings.HasPrefix(target.Path, "/webhooks/bot_runtime/postback/") {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(350 * time.Millisecond):
+	}
+	if guardErr := info.guard(ctx); guardErr != nil {
+		return guardErr
+	}
+	_, err = d.postPart(ctx, postbackURL, body)
+	slog.Info("sofia.dispatch_recovery", "accepted", err == nil)
+	return err
+}
+
+func (d *dispatchEngineImpl) postPart(ctx context.Context, postbackURL string, body []byte) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, postbackURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("new_request: %w", err)
+		return false, fmt.Errorf("new_request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if d.secret != "" {
@@ -217,7 +242,7 @@ func (d *dispatchEngineImpl) sendPart(ctx context.Context, postbackURL, content 
 
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("do: %w", err)
+		return ctx.Err() == nil, fmt.Errorf("do: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusConflict {
@@ -226,15 +251,15 @@ func (d *dispatchEngineImpl) sendPart(ctx context.Context, postbackURL, content 
 		}
 		err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&payload)
 		if err == nil && payload.Code == "ERR_STALE_TURN" {
-			return ErrStaleTurn
+			return false, ErrStaleTurn
 		}
 	}
 	_, _ = io.Copy(io.Discard, resp.Body) // drain to allow connection reuse
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("status: %d", resp.StatusCode)
+		return resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 || resp.StatusCode == 500, fmt.Errorf("status: %d", resp.StatusCode)
 	}
-	return nil
+	return false, nil
 }
 
 // segmentContent splits content into parts of at most TextSegmentationLimit characters,

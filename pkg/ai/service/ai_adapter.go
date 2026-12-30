@@ -25,6 +25,7 @@ import (
 )
 
 // ErrProcessorConflict requires reconciliation after bounded request retries.
+var ErrProcessorInProgress = errors.New("processor still owns this request")
 var ErrProcessorConflict = errors.New("processor session requires reconciliation")
 
 // ErrAmbiguous means the remote operation may have completed.
@@ -293,7 +294,10 @@ func (a *aiAdapter) doOnce(
 			return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrAmbiguous)
 		}
 		if resp.StatusCode == http.StatusConflict {
-			return nil, busyConflict, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorConflict)
+			if busyConflict {
+				return nil, true, ErrProcessorInProgress
+			}
+			return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorConflict)
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorUnauthorized)

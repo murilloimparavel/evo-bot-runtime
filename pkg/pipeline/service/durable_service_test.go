@@ -406,3 +406,38 @@ func TestSofiaGreetingDurableSingleReply(t *testing.T) {
 		t.Fatal("mutated event or repeated dispatch")
 	}
 }
+
+func TestBusyProcessorWaitsForSameRequestWithoutNotice(t *testing.T) {
+	var calls, outputs atomic.Int32
+	c := time.Now().UnixNano() % 1000000000000
+	delivered := make(chan string, 2)
+	ai := &mockAIAdapter{callFn: func(_ context.Context, req *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
+		if req.MessageID != stableMessageID([]string{"busy"}) {
+			t.Error("identity changed")
+		}
+		if calls.Add(1) == 1 {
+			return nil, aiService.ErrProcessorInProgress
+		}
+		return &aiModel.NormalizedResponse{Content: "cached answer"}, nil
+	}}
+	d := &mockDispatchEngine{dispatchFn: func(_ context.Context, _, _ int64, content string, _ model.BotConfig, _ bool, _ string) error {
+		outputs.Add(1)
+		delivered <- content
+		return nil
+	}}
+	svc, _ := testDurableSvc(t, ai, d)
+	if err := svc.Process(context.Background(), durableEvent(c, "busy", "message")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-delivered:
+		if got != "cached answer" || calls.Load() != 2 || outputs.Load() != 1 {
+			t.Fatalf("unexpected output %q", got)
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("missing recovery")
+	}
+}
