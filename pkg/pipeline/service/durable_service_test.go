@@ -337,3 +337,72 @@ func TestAmbiguousProcessorOutcomeStopsDurableRetries(t *testing.T) {
 		t.Fatalf("unexpected calls: %d", calls.Load())
 	}
 }
+
+func TestSofiaWindow(t *testing.T) {
+	e := durableEvent(1, "id", "Oi!")
+	e.BotConfig.DebounceTime = 30
+	check := func(w int) {
+		t.Helper()
+		if got := textWindow(*e); got != w {
+			t.Fatalf("got %d want %d", got, w)
+		}
+	}
+	check(30)
+	e.Metadata = map[string]any{"agent_bot_name": "sofia_orquestradora_crcn", "evoai_crm_event": "message_created"}
+	check(4)
+	e.MessageContent = "Oi, queria cotar"
+	check(10)
+	e.Attachments = []model.Attachment{{FileType: "audio"}}
+	check(30)
+	e.Attachments = nil
+	e.BotConfig.DebounceTime = 0
+	check(0)
+	e.BotConfig.DebounceTime = 30
+	e.Metadata["evoai_crm_event"] = "inactivity_action"
+	check(30)
+}
+
+func TestSofiaGreetingDurableSingleReply(t *testing.T) {
+	c := time.Now().UnixNano() % 1000000000000
+	ctx := context.Background()
+	var calls, sends atomic.Int32
+	sent := make(chan time.Duration, 2)
+	start := time.Now()
+	ai := &mockAIAdapter{callFn: func(_ context.Context, r *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
+		calls.Add(1)
+		return &aiModel.NormalizedResponse{Content: "Olá! Como posso te ajudar hoje?"}, nil
+	}}
+	d := &mockDispatchEngine{dispatchFn: func(_ context.Context, _, _ int64, _ string, _ model.BotConfig, _ bool, _ string) error {
+		sends.Add(1)
+		sent <- time.Since(start)
+		return nil
+	}}
+	svc, repo := testDurableSvc(t, ai, d)
+	defer repo.CancelTurn(ctx, c, c)
+	e := durableEvent(c, "greeting", "oi")
+	e.Metadata = map[string]any{"agent_bot_name": "sofia_orquestradora_crcn", "evoai_crm_event": "message_created"}
+	e.BotConfig.DebounceTime = 30
+	if err := svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := svc.Process(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case elapsed := <-sent:
+		t.Logf("local dispatch %s", elapsed)
+		if elapsed < 3900*time.Millisecond {
+			t.Fatal("did not group")
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("late greeting")
+	}
+	if err := svc.Process(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	if e.BotConfig.DebounceTime != 30 || calls.Load() != 1 || sends.Load() != 1 {
+		t.Fatal("mutated event or repeated dispatch")
+	}
+}

@@ -47,7 +47,26 @@ func (s *durableService) Process(ctx context.Context, e *model.MessageEvent) err
 		return err
 	}
 	// No goroutine or lock acquisition occurs before this durable commit.
-	return s.repo.AcceptEvent(ctx, e)
+	event := *e
+	event.BotConfig.DebounceTime = textWindow(event)
+	return s.repo.AcceptEvent(ctx, &event)
+}
+
+// Preserve shorter configured windows, media processing and non-customer events.
+func textWindow(e model.MessageEvent) int {
+	wait := e.BotConfig.DebounceTime
+	if e.Metadata["agent_bot_name"] != "sofia_orquestradora_crcn" || e.Metadata["evoai_crm_event"] != "message_created" || len(e.Attachments) > 0 || e.ResponseNotice != "" {
+		return wait
+	}
+	text := strings.ToLower(strings.Trim(strings.TrimSpace(e.MessageContent), "!.,? "))
+	switch text {
+	case "":
+		return wait
+	case "oi", "olá", "ola", "bom dia", "boa tarde", "boa noite":
+		return min(wait, 4)
+	default:
+		return min(wait, 10)
+	}
 }
 func (s *durableService) Start() error {
 	// Legacy buffers cannot be reconstructed losslessly once old code has
