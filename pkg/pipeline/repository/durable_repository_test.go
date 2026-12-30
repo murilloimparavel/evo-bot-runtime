@@ -530,3 +530,45 @@ func TestResolvedCycleIsolatedFromQuarantine(t *testing.T) {
 		t.Fatal("old payload claimed", err)
 	}
 }
+
+func TestRecoveryDurableExpiredLeaseRecoversSavedResponse(t *testing.T) {
+	c := time.Now().UnixNano() % 1000000000000
+	r := durableRepo(t)
+	ctx := context.Background()
+	e := eventFor(c, "msg", "hello")
+	defer r.CancelTurn(ctx, e.ContactID, e.ConversationID)
+	if err := r.AcceptEvent(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	first, err := r.ClaimTurn(ctx, fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c), "crashed", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == nil {
+		t.Fatal("missing event")
+	}
+	first.QueueRecovery = true
+	ok, err := r.SaveTurnResult(ctx, first, "saved response", "proof", false)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	// Simulate the failed worker releasing its retry lease; claim is atomic, so
+	// another worker cannot own the same turn until it becomes eligible.
+	if v, err := r.ClaimTurn(ctx, first.Key, "too-early", time.Second); err != nil || v != nil {
+		t.Fatal("live lease was stolen")
+	}
+	if err := r.RetryTurn(ctx, first, 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.ReleaseTurn(ctx, first)
+	recovered, err := r.ClaimTurn(ctx, first.Key, "recovered", time.Second)
+	if err != nil || recovered == nil {
+		t.Fatal("turn not recovered")
+	}
+	if recovered.Phase != "dispatch" || recovered.Content != "saved response" || recovered.TerminalHandoff || !recovered.QueueRecovery || recovered.Provenance != "proof" {
+		t.Fatalf("response not preserved: %+v", recovered)
+	}
+	if ok, _ := r.CompleteTurn(ctx, first); ok {
+		t.Fatal("old token cleaned recovered turn")
+	}
+}

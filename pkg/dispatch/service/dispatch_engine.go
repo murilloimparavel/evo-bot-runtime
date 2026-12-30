@@ -35,11 +35,14 @@ type DispatchEngine interface {
 	) error
 }
 
+var ErrQueuePostbackUnavailable = errors.New("guarded queue postback unavailable")
+
 var ErrStaleTurn = errors.New("CRM rejected stale turn")
 
 // postbackRequest is the JSON body for each HTTP POST to the postback endpoint.
 type postbackRequest struct {
 	SourceAgentBotID    string               `json:"source_agent_bot_id,omitempty"`
+	QueueRecovery       bool                 `json:"sofia_queue_recovery,omitempty"`
 	SourceMessageIDs    []string             `json:"source_message_ids,omitempty"`
 	RuntimeDeliveryID   string               `json:"runtime_delivery_id,omitempty"`
 	Content             string               `json:"content"`
@@ -90,6 +93,9 @@ func (d *dispatchEngineImpl) Dispatch(
 	// postback after the text parts (see below). The CRM also re-detects media
 	// from the text as a fallback, so this is an optimization, not the only path.
 	residual, atts := extractMediaURLs(content)
+	if aiModel.QueueRecovery(ctx) {
+		cfg.TextSegmentationEnabled = false
+	}
 	if aiModel.ResponseProvenance(ctx) != "" {
 		// The attestation covers the exact text. Never transform it or silently
 		// drop its proof during segmentation, signatures, or media extraction.
@@ -194,6 +200,7 @@ func (d *dispatchEngineImpl) sendPart(ctx context.Context, postbackURL, content 
 	}
 	body, err := json.Marshal(postbackRequest{
 		RuntimeDeliveryID:   deliveryID,
+		QueueRecovery:       aiModel.QueueRecovery(ctx) && !force && deliveryID != "" && len(info.sourceMessageIDs) > 0,
 		SourceMessageIDs:    info.sourceMessageIDs,
 		SourceAgentBotID:    info.sourceAgentBotID,
 		Content:             content,
@@ -225,7 +232,10 @@ func (d *dispatchEngineImpl) sendPart(ctx context.Context, postbackURL, content 
 	if guardErr := info.guard(ctx); guardErr != nil {
 		return guardErr
 	}
-	_, err = d.postPart(ctx, postbackURL, body)
+	transient, err = d.postPart(ctx, postbackURL, body)
+	if transient && !force && aiModel.QueueRecovery(ctx) {
+		return fmt.Errorf("%w: %v", ErrQueuePostbackUnavailable, err)
+	}
 	slog.Info("sofia.dispatch_recovery", "accepted", err == nil)
 	return err
 }

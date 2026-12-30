@@ -12,6 +12,7 @@ import (
 	"time"
 
 	brtErrors "github.com/EvolutionAPI/evo-bot-runtime/internal/errors"
+	aiModel "github.com/EvolutionAPI/evo-bot-runtime/pkg/ai/model"
 	"github.com/EvolutionAPI/evo-bot-runtime/pkg/dispatch/service"
 	"github.com/EvolutionAPI/evo-bot-runtime/pkg/pipeline/model"
 )
@@ -414,6 +415,31 @@ func TestDispatchOrdinaryReplySendsSourceIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if received.Force || received.AgentID != "original-bot" || len(received.IDs) != 2 || received.IDs[0] != "source-1" || received.IDs[1] != "source-2" {
+		t.Fatalf("incorrect source contract: %+v", received)
+	}
+}
+
+func TestRecoveryDispatchSendsSourceIDsWithoutForce(t *testing.T) {
+	var received struct {
+		Recovery bool     `json:"sofia_queue_recovery"`
+		IDs      []string `json:"source_message_ids"`
+		AgentID  string   `json:"source_agent_bot_id"`
+		Force    bool     `json:"force"`
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	ctx := service.WithDelivery(context.Background(), "batch", func(context.Context) error { return nil })
+	ctx = aiModel.WithQueueRecovery(ctx, true)
+	ctx = service.WithSourceMessages(ctx, []string{"source-1", "source-2"}, "original-bot")
+	if err := service.NewDispatchEngine("").Dispatch(ctx, 1, 1, "ordinary reply", model.BotConfig{}, false, server.URL); err != nil {
+		t.Fatal(err)
+	}
+	if !received.Recovery || received.Force || received.AgentID != "original-bot" || len(received.IDs) != 2 || received.IDs[0] != "source-1" || received.IDs[1] != "source-2" {
 		t.Fatalf("incorrect source contract: %+v", received)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	aiModel "github.com/EvolutionAPI/evo-bot-runtime/pkg/ai/model"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -54,5 +55,28 @@ func TestRecoverOnlyGuardedCRMPart(t *testing.T) {
 				t.Fatalf("attempts=%d creations=%d err=%v", calls.Load(), created.Load(), err)
 			}
 		})
+	}
+}
+
+func TestQueueReceiptOutage(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req postbackRequest
+		if json.NewDecoder(r.Body).Decode(&req) != nil || !req.QueueRecovery || req.RuntimeDeliveryID != "same:0" {
+			t.Error("invalid receipt")
+		}
+		if attempts.Add(1) <= 2 {
+			w.WriteHeader(503)
+		}
+	}))
+	defer srv.Close()
+	ctx := WithDelivery(context.Background(), "same", func(context.Context) error { return nil })
+	ctx = WithSourceMessages(aiModel.WithQueueRecovery(ctx, true), []string{"id"}, "bot")
+	d := NewDispatchEngine("test").(*dispatchEngineImpl)
+	send := func() error {
+		return d.sendPart(ctx, srv.URL+"/webhooks/bot_runtime/postback/42", "reply", nil, false, "", "0")
+	}
+	if !errors.Is(send(), ErrQueuePostbackUnavailable) || send() != nil || attempts.Load() != 3 {
+		t.Fatal("expected durable resume")
 	}
 }

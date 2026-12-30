@@ -14,3 +14,13 @@ func ResponseProvenance(ctx context.Context) string {
 	proof, _ := ctx.Value(responseProvenanceKey{}).(string)
 	return proof
 }
+
+type queueRecoveryKey struct{}
+
+func WithQueueRecovery(ctx context.Context, enabled bool) context.Context {
+	return context.WithValue(ctx, queueRecoveryKey{}, enabled)
+}
+
+func QueueRecovery(ctx context.Context) bool {
+	return ctx.Value(queueRecoveryKey{}) == true
+}

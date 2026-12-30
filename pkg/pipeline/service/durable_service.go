@@ -234,6 +234,7 @@ func (s *durableService) run(t *repository.DurableTurn) {
 		}
 		content := appendResponseNotice(response.Content, last.ResponseNotice)
 		c, done := cleanupCtx()
+		t.QueueRecovery = response.QueueRecovery && !response.TerminalHandoff
 		ok, err := s.repo.SaveTurnResult(c, t, content, response.KnowledgeProvenance, response.TerminalHandoff)
 		done()
 		if err != nil {
@@ -249,6 +250,7 @@ func (s *durableService) run(t *repository.DurableTurn) {
 		t.TerminalHandoff = response.TerminalHandoff
 	}
 	dispatchCtx := aiModel.WithResponseProvenance(ctx, t.Provenance)
+	dispatchCtx = aiModel.WithQueueRecovery(dispatchCtx, t.QueueRecovery)
 	dispatchCtx = dispatchIface.WithDelivery(dispatchCtx, batchID, func(ctx context.Context) error {
 		ok, err := s.repo.RenewTurn(ctx, t, turnLease)
 		if err != nil {
@@ -271,6 +273,11 @@ func (s *durableService) run(t *repository.DurableTurn) {
 			if completeErr != nil {
 				s.retry(t)
 			}
+			return
+		}
+		if t.QueueRecovery && errors.Is(err, dispatchIface.ErrQueuePostbackUnavailable) {
+			// Resume the persisted dispatch with the same receipt. Never regenerate the turn.
+			s.retry(t)
 			return
 		}
 		slog.Warn("pipeline.turn.dispatch_failed", "batch_ref", batchRef, "revision", t.Revision, "attempt", t.Attempts)
@@ -347,6 +354,9 @@ func (s *durableService) retry(t *repository.DurableTurn) {
 		return
 	}
 	delay := time.Second * time.Duration(1<<min(t.Attempts, 6))
+	if t.QueueRecovery && t.Phase == "dispatch" {
+		delay *= 5
+	}
 	c, done := cleanupCtx()
 	defer done()
 	if err := s.repo.RetryTurn(c, t, delay); err != nil {

@@ -325,7 +325,7 @@ func (a *aiAdapter) doOnce(
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
 
-	return &model.NormalizedResponse{Content: content, TerminalHandoff: terminalHandoff, KnowledgeProvenance: proof}, false, nil
+	return &model.NormalizedResponse{Content: content, TerminalHandoff: terminalHandoff, QueueRecovery: !terminalHandoff && hasDataSignal(&a2aResp, "sofia_queue_recovery"), KnowledgeProvenance: proof}, false, nil
 }
 
 func processorInProgress(body []byte) bool {
@@ -397,12 +397,16 @@ func extractResponseText(resp *model.A2AResponse) string {
 // hasTerminalHandoff recognizes only the processor's explicit data artifact.
 // Ordinary response text or user-controlled metadata cannot activate CRM force.
 func hasTerminalHandoff(resp *model.A2AResponse) bool {
+	return hasDataSignal(resp, "terminal_handoff")
+}
+
+func hasDataSignal(resp *model.A2AResponse, key string) bool {
 	if resp == nil || resp.Result == nil {
 		return false
 	}
 	for _, artifact := range resp.Result.Artifacts {
 		for _, part := range artifact.Parts {
-			if part.Type == "data" && part.Data["terminal_handoff"] == true {
+			if part.Type == "data" && part.Data[key] == true {
 				return true
 			}
 		}

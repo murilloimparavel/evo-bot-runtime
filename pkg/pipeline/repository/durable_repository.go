@@ -30,6 +30,7 @@ type DurableTurn struct {
 	Provenance       string               `json:"provenance,omitempty"`
 	QuarantineReason string               `json:"quarantine_reason,omitempty"`
 	FailureNotified  bool                 `json:"failure_notified,omitempty"`
+	QueueRecovery    bool                 `json:"queue_recovery,omitempty"`
 	TerminalHandoff  bool                 `json:"terminal_handoff,omitempty"`
 }
 
@@ -184,7 +185,7 @@ func (r *redisPipelineRepository) AcceptEvent(ctx context.Context, e *model.Mess
  if raw then t=cjson.decode(raw) else t={key=key,revision=0,events={}} end
  table.insert(t.events,ARGV[1]); t.revision=t.revision+1
  t.phase='waiting'; t.token=''; t.due_at=tonumber(ARGV[2]); t.attempts=0
- t.content=nil; t.provenance=nil; t.terminal_handoff=nil; t.failure_notified=nil
+ t.content=nil; t.provenance=nil; t.terminal_handoff=nil; t.queue_recovery=nil; t.failure_notified=nil
  local value=cjson.encode(t)
  if advance then redis.call('SET',KEYS[7],ARGV[3]) end
  redis.call('SET',key,value)
@@ -301,9 +302,9 @@ func (r *redisPipelineRepository) RenewTurn(ctx context.Context, t *DurableTurn,
 }
 func (r *redisPipelineRepository) SaveTurnResult(ctx context.Context, t *DurableTurn, content, proof string, terminal bool) (bool, error) {
 	n, err := r.rdb.Eval(ctx, guardTurn+`
- t.phase='dispatch'; t.content=ARGV[3]; t.provenance=ARGV[4]; t.terminal_handoff=(ARGV[5]=='true')
+ t.phase='dispatch'; t.content=ARGV[3]; t.provenance=ARGV[4]; t.terminal_handoff=(ARGV[5]=='true'); t.queue_recovery=(ARGV[6]=='true')
  redis.call('SET',KEYS[1],cjson.encode(t)); return 1
- `, []string{t.Key, readyTurnsKey, t.Key + ":lease"}, t.Revision, t.Token, content, proof, fmt.Sprint(terminal)).Int()
+ `, []string{t.Key, readyTurnsKey, t.Key + ":lease"}, t.Revision, t.Token, content, proof, fmt.Sprint(terminal), fmt.Sprint(t.QueueRecovery && !terminal)).Int()
 	return n == 1, err
 }
 func (r *redisPipelineRepository) RetryTurn(ctx context.Context, t *DurableTurn, delay time.Duration) error {

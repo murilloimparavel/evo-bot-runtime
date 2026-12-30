@@ -295,3 +295,24 @@ func TestCall_NonOKStatus_ReturnsError(t *testing.T) {
 		t.Fatal("expected error for non-200 response, got nil")
 	}
 }
+
+func TestCall_RecognizesQueueRecoveryDataArtifact(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(aiModel.A2AResponse{Result: &aiModel.A2AResult{
+			Artifacts: []aiModel.A2AArtifact{
+				{Parts: []aiModel.A2APart{{Type: "text", Text: "Vou encaminhar para o suporte."}}},
+				{Parts: []aiModel.A2APart{{Type: "data", Data: map[string]any{"sofia_queue_recovery": true}}}},
+			},
+		}})
+	}))
+	defer server.Close()
+
+	adapter := aiService.NewAIAdapter(30, 0, 0)
+	resp, err := adapter.Call(context.Background(), &aiModel.A2ARequest{OutgoingURL: server.URL, Message: "preciso de uma pessoa"})
+	if err != nil {
+		t.Fatalf("Call returned unexpected error: %v", err)
+	}
+	if resp.Content != "Vou encaminhar para o suporte." || resp.TerminalHandoff || !resp.QueueRecovery {
+		t.Fatalf("response = %+v, want text and terminal handoff marker", resp)
+	}
+}

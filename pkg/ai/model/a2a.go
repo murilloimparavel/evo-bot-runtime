@@ -88,5 +88,6 @@ type A2APart struct {
 type NormalizedResponse struct {
 	Content             string
 	TerminalHandoff     bool
+	QueueRecovery       bool
 	KnowledgeProvenance string
 }
