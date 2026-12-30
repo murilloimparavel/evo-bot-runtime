@@ -445,3 +445,88 @@ func TestReviewLegacyTurnAllowsFutureEventsAfterArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResolvedCycleIsolatedFromQuarantine(t *testing.T) {
+	ctx := context.Background()
+	c := time.Now().UnixNano() % 1000000000000
+	client := redis.NewClient(testhelpers.RedisOptions())
+	defer client.Close()
+	r := durableRepo(t)
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
+	q := "bot_runtime:durable:v2:quarantine"
+	if err := r.AcceptEvent(ctx, eventFor(c, "old", "old")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := r.ClaimTurn(ctx, key, "owner", time.Minute)
+	if err != nil || first == nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.QuarantineTurn(ctx, first, "processor_outcome_unknown"); !ok || err != nil {
+		t.Fatal(err)
+	}
+	frozen := client.Get(ctx, key).Val()
+	ms := time.Now().UnixMilli() - 5000
+	defer func() {
+		for _, k := range []string{key, fmt.Sprintf("%s:cycle:%d", key, ms), fmt.Sprintf("%s:cycle:%d", key, ms+20)} {
+			client.ZRem(ctx, q, k)
+			client.ZRem(ctx, "bot_runtime:durable:v2:ready", k)
+			client.Del(ctx, k, k+":current", k+":lease")
+		}
+	}()
+	client.ZAdd(ctx, q, redis.Z{Member: key, Score: float64(ms - 1)})
+	incoming := func(id string, at int64) *model.MessageEvent {
+		e := eventFor(c, id, "new")
+		e.Resolution = &model.ResolutionBoundary{ResolvedMS: at, ReceivedMS: ms + 100}
+		return e
+	}
+	for _, at := range []int64{0, ms - 1, ms + 100, ms + 101} {
+		if !errors.Is(r.AcceptEvent(ctx, incoming("unsafe", at)), repository.ErrTurnQuarantined) {
+			t.Fatal("invalid boundary accepted", at)
+		}
+	}
+	if err := r.CancelTurn(ctx, c, c); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 20)
+	for i := 0; i < 20; i++ {
+		go func() { results <- r.AcceptEvent(ctx, incoming("new", ms)) }()
+	}
+	for i := 0; i < 20; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.AcceptEvent(ctx, incoming("old", ms)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.AcceptEvent(ctx, incoming("next", ms)); err != nil {
+		t.Fatal(err)
+	}
+	cycle := fmt.Sprintf("%s:cycle:%d", key, ms)
+	turn, err := r.ClaimTurn(ctx, cycle, "owner2", time.Minute)
+	if err != nil || turn == nil || len(turn.Events) != 2 || turn.Events[0].MessageID != "new" || turn.Events[1].MessageID != "next" {
+		t.Fatal("missing or duplicated event", err)
+	}
+	if ok, err := r.QuarantineTurn(ctx, turn, "processor_outcome_unknown"); !ok || err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(r.AcceptEvent(ctx, incoming("same", ms)), repository.ErrTurnQuarantined) {
+		t.Fatal("same cycle bypassed quarantine")
+	}
+	if _, err := r.(repository.QuarantineReviewer).ReviewQuarantinedTurn(ctx, cycle, client.Get(ctx, cycle).Val(), false); err != nil {
+		t.Fatal(err)
+	}
+	client.ZAdd(ctx, q, redis.Z{Member: cycle, Score: float64(ms + 10)})
+	if err := r.AcceptEvent(ctx, incoming("third", ms+20)); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(r.AcceptEvent(ctx, incoming("late", ms)), repository.ErrTurnQuarantined) {
+		t.Fatal("late arrival accepted")
+	}
+	if client.Get(ctx, key).Val() != frozen || client.ZScore(ctx, q, key).Val() != float64(ms-1) {
+		t.Fatal("old quarantine changed")
+	}
+	if got, err := r.ClaimTurn(ctx, key, "forbidden", time.Minute); err != nil || got != nil {
+		t.Fatal("old payload claimed", err)
+	}
+}

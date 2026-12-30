@@ -39,21 +39,28 @@ type PipelineState struct {
 	ResponseNotice string         `json:"response_notice,omitempty"`
 }
 
+// ResolutionBoundary is provided by the authenticated CRM for eligible live inputs.
+type ResolutionBoundary struct {
+	ResolvedMS int64 `json:"resolved_ms"`
+	ReceivedMS int64 `json:"received_ms"`
+}
+
 // MessageEvent is the inbound payload from evo-ai-crm AgentBotListener.
 // All JSON tags are snake_case — matches the wire format exactly.
 type MessageEvent struct {
-	AgentBotID     string         `json:"agent_bot_id"`
-	ConversationID int64          `json:"conversation_id"`
-	ContactID      int64          `json:"contact_id"`
-	MessageID      string         `json:"message_id"`
-	MessageContent string         `json:"message_content"`
-	ResponseNotice string         `json:"response_notice,omitempty"`
-	Attachments    []Attachment   `json:"attachments,omitempty"` // EVO-2180: incoming media (image/audio/…)
-	ApiKey         string         `json:"api_key"`
-	OutgoingURL    string         `json:"outgoing_url"`
-	BotConfig      BotConfig      `json:"bot_config"`
-	PostbackURL    string         `json:"postback_url"`
-	Metadata       map[string]any `json:"metadata,omitempty"`
+	Resolution     *ResolutionBoundary `json:"resolution,omitempty"`
+	AgentBotID     string              `json:"agent_bot_id"`
+	ConversationID int64               `json:"conversation_id"`
+	ContactID      int64               `json:"contact_id"`
+	MessageID      string              `json:"message_id"`
+	MessageContent string              `json:"message_content"`
+	ResponseNotice string              `json:"response_notice,omitempty"`
+	Attachments    []Attachment        `json:"attachments,omitempty"` // EVO-2180: incoming media (image/audio/…)
+	ApiKey         string              `json:"api_key"`
+	OutgoingURL    string              `json:"outgoing_url"`
+	BotConfig      BotConfig           `json:"bot_config"`
+	PostbackURL    string              `json:"postback_url"`
+	Metadata       map[string]any      `json:"metadata,omitempty"`
 }
 
 // Attachment is an incoming media item forwarded by the CRM. The AI adapter

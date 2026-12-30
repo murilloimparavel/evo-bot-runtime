@@ -16,6 +16,7 @@ import (
 type request struct {
 	contact, conversation int64
 	legacy                bool
+	cycle                 int64
 	approval              string
 }
 
@@ -27,7 +28,14 @@ func (r request) key() (string, error) {
 	if r.legacy {
 		prefix = "bot_runtime:durable:"
 	}
-	return fmt.Sprintf("%s%d:%d", prefix, r.contact, r.conversation), nil
+	if r.cycle < 0 || (r.legacy && r.cycle != 0) {
+		return "", errors.New("invalid cycle")
+	}
+	key := fmt.Sprintf("%s%d:%d", prefix, r.contact, r.conversation)
+	if r.cycle > 0 {
+		key += fmt.Sprintf(":cycle:%d", r.cycle)
+	}
+	return key, nil
 }
 
 func review(ctx context.Context, client *redis.Client, req request) (string, error) {
@@ -61,6 +69,7 @@ func run() error {
 	var req request
 	flag.Int64Var(&req.contact, "contact", 0, "runtime contact reference")
 	flag.Int64Var(&req.conversation, "conversation", 0, "conversation display number")
+	flag.Int64Var(&req.cycle, "cycle", 0, "CRM resolution timestamp in milliseconds for an isolated cycle")
 	flag.BoolVar(&req.legacy, "legacy", false, "review legacy record instead of v2")
 	flag.StringVar(&req.approval, "archive-reviewed", "", "exact reference from reviewed preview (default is read only)")
 	flag.Parse()

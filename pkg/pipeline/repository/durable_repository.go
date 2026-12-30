@@ -60,7 +60,7 @@ type QuarantineReviewer interface {
 	ReviewQuarantinedTurn(context.Context, string, string, bool) (string, error)
 }
 
-var reviewableTurnKey = regexp.MustCompile(`^bot_runtime:durable:(v2:)?[0-9]+:[0-9]+$`)
+var reviewableTurnKey = regexp.MustCompile(`^bot_runtime:durable:(v2:)?[0-9]+:[0-9]+(:cycle:[1-9][0-9]*)?$`)
 
 // ReviewQuarantinedTurn previews (apply=false) or atomically archives a blocked
 // v2 or legacy turn. expectedRaw is an exact compare-and-set precondition. The
@@ -73,7 +73,11 @@ func (r *redisPipelineRepository) ReviewQuarantinedTurn(ctx context.Context, key
 	digest := sha256.Sum256([]byte(key + "\x00" + expectedRaw))
 	archive := "bot_runtime:durable:reviewed:" + hex.EncodeToString(digest[:])
 	legacy := !strings.HasPrefix(key, "bot_runtime:durable:v2:")
-	v2Key := key
+	base, _, cycle := strings.Cut(key, ":cycle:")
+	if legacy && cycle {
+		return "", ErrReviewPreconditionFailed
+	}
+	v2Key := base
 	if legacy {
 		v2Key = strings.Replace(key, "bot_runtime:durable:", "bot_runtime:durable:v2:", 1)
 	}
@@ -102,7 +106,7 @@ func (r *redisPipelineRepository) ReviewQuarantinedTurn(ctx context.Context, key
 			return "", ErrReviewPreconditionFailed
 		}
 		receipt := sha256.Sum256([]byte(e.AgentBotID + "\x00" + e.MessageID))
-		keys = append(keys, key+":receipt:"+hex.EncodeToString(receipt[:]))
+		keys = append(keys, base+":receipt:"+hex.EncodeToString(receipt[:]))
 	}
 	const check = `
 if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
@@ -150,20 +154,43 @@ func (r *redisPipelineRepository) AcceptEvent(ctx context.Context, e *model.Mess
 	legacyReceipt := legacyKey + ":receipt:" + hex.EncodeToString(digest[:])
 	// Receipt and payload are committed together; no acceptance marker can exist
 	// without its corresponding recoverable event. No TTL on unfinished work.
+	var resolved int64
+	if b := e.Resolution; b != nil && b.ResolvedMS > 0 && b.ReceivedMS > b.ResolvedMS && b.ReceivedMS <= time.Now().UnixMilli() {
+		resolved = b.ResolvedMS
+	}
 	result, err := r.rdb.Eval(ctx, `
  if redis.call('EXISTS',KEYS[4]) == 1 then return -1 end
- if redis.call('ZSCORE',KEYS[5],KEYS[1]) then return -2 end
+ local current=redis.call('GET',KEYS[7])
+ local key=KEYS[1]
+ if current then
+   if tonumber(ARGV[3]) < tonumber(current) then return -2 end
+   key=key..':cycle:'..current
+ end
+ local blocked=redis.call('ZSCORE',KEYS[5],key)
+ -- A resolution separates only later inputs. Never rotate the blocked payload,
+ -- its score, or its receipts. Concurrent arrivals share one new cycle.
+ local advance = blocked or (current and ARGV[3] ~= current)
+ if advance then
+   if redis.call('EXISTS',key..':lease') == 1 or redis.call('ZSCORE',KEYS[3],key) then return -2 end
+   if blocked then
+     if ARGV[3] == '0' or tonumber(ARGV[3]) <= tonumber(blocked) or redis.call('EXISTS',key) == 0 then return -2 end
+   elseif redis.call('EXISTS',key) == 1 then return -2 end
+   key=KEYS[1]..':cycle:'..ARGV[3]
+   if redis.call('EXISTS',key,key..':lease') ~= 0 or redis.call('ZSCORE',KEYS[5],key) then return -2 end
+ end
  if redis.call('EXISTS',KEYS[6]) == 1 then return -1 end
  if redis.call('EXISTS',KEYS[2]) == 1 then return 0 end
- local raw=redis.call('GET',KEYS[1]); local t
- if raw then t=cjson.decode(raw) else t={key=KEYS[1],revision=0,events={}} end
+ local raw=redis.call('GET',key); local t
+ if raw then t=cjson.decode(raw) else t={key=key,revision=0,events={}} end
  table.insert(t.events,ARGV[1]); t.revision=t.revision+1
  t.phase='waiting'; t.token=''; t.due_at=tonumber(ARGV[2]); t.attempts=0
  t.content=nil; t.provenance=nil; t.terminal_handoff=nil; t.failure_notified=nil
- redis.call('SET',KEYS[1],cjson.encode(t))
+ local value=cjson.encode(t)
+ if advance then redis.call('SET',KEYS[7],ARGV[3]) end
+ redis.call('SET',key,value)
  redis.call('SET',KEYS[2],'1')
- redis.call('ZADD',KEYS[3],ARGV[2],KEYS[1]); return 1
- `, []string{key, receipt, readyTurnsKey, legacyKey, quarantineTurnsKey, legacyReceipt}, raw, time.Now().Add(time.Duration(e.BotConfig.DebounceTime)*time.Second).UnixMilli()).Int()
+ redis.call('ZADD',KEYS[3],ARGV[2],key); return 1
+ `, []string{key, receipt, readyTurnsKey, legacyKey, quarantineTurnsKey, legacyReceipt, key + ":current"}, raw, time.Now().Add(time.Duration(e.BotConfig.DebounceTime)*time.Second).UnixMilli(), resolved).Int()
 	if err != nil {
 		return err
 	}
@@ -180,6 +207,7 @@ func (r *redisPipelineRepository) ReadyTurns(ctx context.Context, limit int) ([]
 }
 func (r *redisPipelineRepository) ClaimTurn(ctx context.Context, key, token string, lease time.Duration) (*DurableTurn, error) {
 	raw, err := r.rdb.Eval(ctx, `
+ if redis.call('ZSCORE',KEYS[4],KEYS[1]) then return '' end
  local raw=redis.call('GET',KEYS[1]); if not raw then redis.call('ZREM',KEYS[2],KEYS[1]); return '' end
  if redis.call('EXISTS',KEYS[3]) == 1 then
    redis.call('ZADD',KEYS[2],tonumber(ARGV[1])+math.max(1,redis.call('PTTL',KEYS[3])),KEYS[1]); return ''
@@ -220,7 +248,8 @@ func (r *redisPipelineRepository) ClaimTurn(ctx context.Context, key, token stri
 			if err = decoded.Validate(); err != nil {
 				break
 			}
-			if durableKey(decoded.ContactID, decoded.ConversationID) != key {
+			base, epoch, cycle := strings.Cut(key, ":cycle:")
+			if durableKey(decoded.ContactID, decoded.ConversationID) != base || (cycle && (decoded.Resolution == nil || fmt.Sprint(decoded.Resolution.ResolvedMS) != epoch)) {
 				err = errors.New("event identity does not match turn")
 				break
 			}
@@ -303,7 +332,11 @@ func (r *redisPipelineRepository) CompleteTurn(ctx context.Context, t *DurableTu
 	return n == 1, err
 }
 func (r *redisPipelineRepository) CancelTurn(ctx context.Context, cid, vid int64) error {
-	_, err := r.rdb.Eval(ctx, `redis.call('DEL',KEYS[1]);redis.call('ZREM',KEYS[2],KEYS[1]);return 1`, []string{durableKey(cid, vid), readyTurnsKey}).Result()
+	_, err := r.rdb.Eval(ctx, `local key=KEYS[1]
+ local epoch=redis.call('GET',key..':current')
+ if epoch then key=key..':cycle:'..epoch end
+ if redis.call('ZSCORE',KEYS[3],key) then return 0 end
+ redis.call('DEL',key);redis.call('ZREM',KEYS[2],key);return 1`, []string{durableKey(cid, vid), readyTurnsKey, quarantineTurnsKey}).Result()
 	return err
 }
 
