@@ -24,7 +24,9 @@ import (
 	"github.com/EvolutionAPI/evo-bot-runtime/pkg/ai/model"
 )
 
-// ErrProcessorConflict requires reconciliation after bounded request retries.
+// ErrProcessorDeferred identifies explicit session busy or rate limiting only.
+var ErrProcessorDeferred = errors.New("processor deferred execution")
+
 var ErrProcessorInProgress = errors.New("processor still owns this request")
 var ErrProcessorConflict = errors.New("processor session requires reconciliation")
 
@@ -303,7 +305,7 @@ func (a *aiAdapter) doOnce(
 			return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorUnauthorized)
 		}
 		if busyUnavailable || resp.StatusCode == http.StatusTooManyRequests {
-			return nil, true, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor", resp.StatusCode)
+			return nil, true, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorDeferred)
 		}
 		return nil, false, fmt.Errorf("pipeline.ai.status: unexpected %d from AI Processor: %w", resp.StatusCode, ErrProcessorPermanent)
 	}

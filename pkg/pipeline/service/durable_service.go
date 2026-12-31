@@ -228,7 +228,11 @@ func (s *durableService) run(t *repository.DurableTurn) {
 				return
 			}
 			slog.Warn("pipeline.turn.ai_failed", "batch_ref", batchRef, "revision", t.Revision, "reason", aiFailureReason(err, response))
-			s.failureNotice(ctx, t, last, batchID)
+			// A retry is still responsible for the reply. Only a terminal
+			// failure may produce a separate, idempotent notice.
+			if t.Attempts >= maxDurableAttempts {
+				s.failureNotice(ctx, t, last, batchID, err)
+			}
 			s.retry(t)
 			return
 		}
@@ -396,7 +400,7 @@ func (s *durableService) Shutdown(ctx context.Context) {
 	}
 }
 
-func (s *durableService) failureNotice(ctx context.Context, t *repository.DurableTurn, e model.MessageEvent, batchID string) {
+func (s *durableService) failureNotice(ctx context.Context, t *repository.DurableTurn, e model.MessageEvent, batchID string, cause error) {
 	if t.FailureNotified || ctx.Err() != nil {
 		return
 	}
@@ -406,6 +410,14 @@ func (s *durableService) failureNotice(ctx context.Context, t *repository.Durabl
 	}
 	if notice == "" {
 		return
+	}
+	// Only explicit deferrals can request the CRM's guarded queue recovery.
+	// Never announce a successful handoff before the CRM verifies ownership.
+	if e.Metadata["agent_bot_name"] == "sofia_orquestradora_crcn" && e.Metadata["evoai_crm_event"] == "message_created" {
+		notice = "Recebi sua mensagem. Nossa equipe atende por aqui todos os dias, das 9h às 20h, no horário de Brasília."
+		if errors.Is(cause, aiIface.ErrProcessorDeferred) {
+			ctx = aiModel.WithQueueRecovery(ctx, true)
+		}
 	}
 	noticeContext := dispatchIface.WithDelivery(ctx, "notice:"+batchID, func(c context.Context) error {
 		ok, err := s.repo.RenewTurn(c, t, turnLease)
@@ -423,6 +435,7 @@ func (s *durableService) failureNotice(ctx context.Context, t *repository.Durabl
 	}
 	noticeContext = dispatchIface.WithSourceMessages(noticeContext, ids, e.AgentBotID)
 	if err := s.dispatch.Dispatch(noticeContext, e.ContactID, e.ConversationID, notice, e.BotConfig, false, e.PostbackURL); err != nil {
+		slog.Warn("pipeline.turn.final_notice_failed", "batch_ref", telemetryRef(batchID))
 		return
 	}
 	c, done := cleanupCtx()
