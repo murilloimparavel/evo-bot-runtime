@@ -87,3 +87,9 @@ serially (`go test -p 1`) because they otherwise share that test DB. New tests c
 atomic deduplication, full-event recovery, stale generation fencing, competing
 leases, saved dispatch replay, rapid messages, restart of the accepting process,
 and delaying new AI execution until the old cancelled call actually returns.
+
+## S1 da Sofia
+
+Em message_created da sofia_orquestradora_crcn, a última verificação roda antes de gravar o texto e antes de enviar uma resposta recuperada do armazenamento. Se identificar comentário interno ou anúncio de fila sem confirmação, substitui a saída por uma resposta segura no mesmo processamento. Preserva a chave de entrega, a revisão e os IDs de origem. O evento sofia.public_reply_recovered permite medir esses casos sem registrar texto ou dados pessoais. A substituição não chama o modelo nem solicita transferência.
+
+Uma resposta assinada não pode ser reescrita. Se for bloqueada, exige revisão com o motivo protected_reply_blocked. Uma entrega ambígua mantém a política de quarentena existente. Para verificar localmente, use REDIS_TEST_URL apontando para uma instância descartável exclusiva e execute os testes de pkg/dispatch/service, pkg/pipeline/service, pkg/pipeline/repository e pkg/ai/service.

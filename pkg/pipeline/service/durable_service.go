@@ -232,10 +232,26 @@ func (s *durableService) run(t *repository.DurableTurn) {
 			s.retry(t)
 			return
 		}
-		content := appendResponseNotice(response.Content, last.ResponseNotice)
-		c, done := cleanupCtx()
+		t.Content = appendResponseNotice(response.Content, last.ResponseNotice)
 		t.QueueRecovery = response.QueueRecovery && !response.TerminalHandoff
-		ok, err := s.repo.SaveTurnResult(c, t, content, response.KnowledgeProvenance, response.TerminalHandoff)
+		t.Provenance = response.KnowledgeProvenance
+		t.TerminalHandoff = response.TerminalHandoff
+	}
+	// Filter before persistence and recheck old persisted results on restart.
+	// Use the original delivery guard, source IDs and idempotency key exactly once.
+	if last.Metadata["agent_bot_name"] == "sofia_orquestradora_crcn" && last.Metadata["evoai_crm_event"] == "message_created" {
+		if safe, blocked := dispatchIface.SofiaPublicReply(t.Content, strings.Join(texts, " "), t.TerminalHandoff, t.QueueRecovery); blocked {
+			if t.Provenance != "" {
+				s.quarantine(t, "protected_reply_blocked")
+				return
+			}
+			slog.Warn("sofia.public_reply_recovered", "batch_ref", batchRef, "revision", t.Revision)
+			t.Content = safe
+		}
+	}
+	if t.Phase != "dispatch" {
+		c, done := cleanupCtx()
+		ok, err := s.repo.SaveTurnResult(c, t, t.Content, t.Provenance, t.TerminalHandoff)
 		done()
 		if err != nil {
 			slog.Error("pipeline.turn.result_save_failed", "batch_ref", batchRef, "revision", t.Revision)
@@ -246,9 +262,6 @@ func (s *durableService) run(t *repository.DurableTurn) {
 			return
 		}
 		t.Phase = "dispatch"
-		t.Content = content
-		t.Provenance = response.KnowledgeProvenance
-		t.TerminalHandoff = response.TerminalHandoff
 	}
 	dispatchCtx := aiModel.WithResponseProvenance(ctx, t.Provenance)
 	dispatchCtx = aiModel.WithQueueRecovery(dispatchCtx, t.QueueRecovery)

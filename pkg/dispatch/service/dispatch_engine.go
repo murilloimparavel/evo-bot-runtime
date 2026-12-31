@@ -104,7 +104,7 @@ func (d *dispatchEngineImpl) Dispatch(
 	postbackURL string,
 ) error {
 	// Check the entire response before splitting, even on persisted retries.
-	if internalReply.MatchString(strings.Join(strings.Fields(stripFormatting.Replace(content)), " ")) {
+	if internalReply.MatchString(normalizeReply(content)) {
 		return ErrInternalReply
 	}
 	// Pull media URLs out of the full response BEFORE segmenting, so media is

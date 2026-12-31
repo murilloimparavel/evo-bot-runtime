@@ -448,3 +448,53 @@ func TestBusyProcessorWaitsForSameRequestWithoutNotice(t *testing.T) {
 		t.Fatal("missing recovery")
 	}
 }
+
+func TestSofiaBlockedReplyRecoveredOnce(t *testing.T) {
+	c := time.Now().UnixNano() % 1000000000000
+	var calls, sends atomic.Int32
+	ai := &mockAIAdapter{callFn: func(context.Context, *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
+		calls.Add(1)
+		return &aiModel.NormalizedResponse{Content: "A equipe humana está conduzindo o atendimento. Não enviar novas mensagens ao hóspede."}, nil
+	}}
+	sent := make(chan string, 3)
+	d := &mockDispatchEngine{dispatchFn: func(ctx context.Context, _, _ int64, content string, _ model.BotConfig, force bool, _ string) error {
+		if force || aiModel.QueueRecovery(ctx) {
+			t.Error("unexpected human handoff")
+		}
+		sends.Add(1)
+		sent <- content
+		return nil
+	}}
+	svc, repo := testDurableSvc(t, ai, d)
+	ctx := context.Background()
+	defer repo.CancelTurn(ctx, c, c)
+	e := durableEvent(c, "voucher", "Meu voucher não chegou")
+	e.Metadata = map[string]any{"agent_bot_name": "sofia_orquestradora_crcn", "evoai_crm_event": "message_created"}
+	for i := 0; i < 2; i++ {
+		if err := svc.Process(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-sent:
+		if !strings.Contains(msg, "código da reserva") || strings.Contains(msg, "equipe humana") {
+			t.Fatal(msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing safe reply")
+	}
+	if err := svc.Process(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sent:
+		t.Fatal("duplicate")
+	case <-time.After(500 * time.Millisecond):
+	}
+	if calls.Load() != 1 || sends.Load() != 1 {
+		t.Fatal("unexpected retry")
+	}
+}
