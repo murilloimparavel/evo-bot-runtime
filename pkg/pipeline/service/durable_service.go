@@ -245,6 +245,7 @@ func (s *durableService) run(t *repository.DurableTurn) {
 		if !ok {
 			return
 		}
+		t.Phase = "dispatch"
 		t.Content = content
 		t.Provenance = response.KnowledgeProvenance
 		t.TerminalHandoff = response.TerminalHandoff
