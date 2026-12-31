@@ -39,6 +39,21 @@ var ErrQueuePostbackUnavailable = errors.New("guarded queue postback unavailable
 
 var ErrStaleTurn = errors.New("CRM rejected stale turn")
 
+// ErrInternalReply is terminal for this response only. Never replay it or
+// block subsequent customer messages behind a quarantined turn.
+var ErrInternalReply = errors.New("internal agent commentary blocked")
+
+var internalReply = regexp.MustCompile("(?i)" +
+	`(?:\b(?:encerr(?:o|ei|ando|ar)|finaliz(?:o|ei|ando|ar)) (?:o |este )?(?:turno|loop)\b|` +
+	`sem (?:enviar )?resposta (?:ao|para o) (?:cliente|h[oó]spede)|` +
+	`(?:conversa|cliente|h[oó]spede) (?:j[aá] )?(?:est[aá]|segue) (?:em|sob) atendimento humano|` +
+	`mensagem do atendente humano|modelo de continuidade de pr[eé]-reserva|` +
+	`n[aã]o (?:vou|devo|irei) (?:mais )?intervir|n[aã]o cabe (?:nova )?triagem|` +
+	`(?:permanecerei|permanecer|permane[cç]o|ficarei|manter|mantenho) (?:em )?sil[eê]ncio|` +
+	`\b(?:exit_loop|transfer_to_human|transfer_to_agent|crcn_humano_atendendo)\b)`)
+
+var stripFormatting = strings.NewReplacer("*", "", "~", "", "\x60", "", "\u200b", "")
+
 // postbackRequest is the JSON body for each HTTP POST to the postback endpoint.
 type postbackRequest struct {
 	SourceAgentBotID    string               `json:"source_agent_bot_id,omitempty"`
@@ -88,6 +103,10 @@ func (d *dispatchEngineImpl) Dispatch(
 	terminalHandoff bool,
 	postbackURL string,
 ) error {
+	// Check the entire response before splitting, even on persisted retries.
+	if internalReply.MatchString(strings.Join(strings.Fields(stripFormatting.Replace(content)), " ")) {
+		return ErrInternalReply
+	}
 	// Pull media URLs out of the full response BEFORE segmenting, so media is
 	// not split across text parts. Media is delivered in a single dedicated
 	// postback after the text parts (see below). The CRM also re-detects media

@@ -266,8 +266,12 @@ func (s *durableService) run(t *repository.DurableTurn) {
 	// turn supersedes this response. Include them for ordinary replies too.
 	dispatchCtx = dispatchIface.WithSourceMessages(dispatchCtx, ids, last.AgentBotID)
 	if err := s.dispatch.Dispatch(dispatchCtx, last.ContactID, last.ConversationID, t.Content, last.BotConfig, t.TerminalHandoff, last.PostbackURL); err != nil {
-		if errors.Is(err, dispatchIface.ErrStaleTurn) {
-			slog.Info("pipeline.turn.stale_response_discarded", "batch_ref", batchRef, "revision", t.Revision)
+		if errors.Is(err, dispatchIface.ErrStaleTurn) || errors.Is(err, dispatchIface.ErrInternalReply) {
+			if errors.Is(err, dispatchIface.ErrInternalReply) {
+				slog.Warn("sofia.internal_reply_blocked", "batch_ref", batchRef, "revision", t.Revision)
+			} else {
+				slog.Info("pipeline.turn.stale_response_discarded", "batch_ref", batchRef, "revision", t.Revision)
+			}
 			c, done := cleanupCtx()
 			_, completeErr := s.repo.CompleteTurn(c, t)
 			done()

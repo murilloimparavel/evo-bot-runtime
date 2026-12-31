@@ -443,3 +443,30 @@ func TestRecoveryDispatchSendsSourceIDsWithoutForce(t *testing.T) {
 		t.Fatalf("incorrect source contract: %+v", received)
 	}
 }
+
+func TestInternalDecisionBlockedBeforeFirstPostback(t *testing.T) {
+	server, parts, mu := collectParts(t)
+	eng := service.NewDispatchEngine("")
+	cfg := model.BotConfig{TextSegmentationEnabled: true}
+	for _, note := range []string{
+		"Olá!\n\nEncerro o turno sem resposta ao cliente: a conversa já está em atendimento humano.",
+		"Não vou intervir.", "A conversa já está em atendimento humano.", "Permaneço em silêncio.",
+		"Vou **encerrar**\no turno.", "exit_loop", "[Modelo de continuidade de pré-reserva] Olá!",
+	} {
+		for _, force := range []bool{false, true} {
+			err := eng.Dispatch(context.Background(), 1, 2, note, cfg, force, server.URL)
+			if !errors.Is(err, service.ErrInternalReply) {
+				t.Fatalf("unexpected result: %v", err)
+			}
+		}
+	}
+	const safe = "Para localizar sua pré-reserva, pode me informar o número da reserva ou o nome completo do titular?"
+	if err := eng.Dispatch(context.Background(), 1, 2, safe, model.BotConfig{}, false, server.URL); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*parts) != 1 || (*parts)[0] != safe {
+		t.Fatal("unexpected postbacks")
+	}
+}

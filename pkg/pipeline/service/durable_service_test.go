@@ -207,7 +207,14 @@ func TestDurableProductionConstructorRejectsUndrainedLegacyWork(t *testing.T) {
 	}
 }
 
-func TestDurableStaleHandoffDoesNotRetry(t *testing.T) {
+func TestDurableRejectedTurnDoesNotRetry(t *testing.T) {
+	for _, reason := range []error{dispatchIface.ErrStaleTurn, dispatchIface.ErrInternalReply} {
+		t.Run(reason.Error(), func(t *testing.T) { checkRejectedTurn(t, reason) })
+	}
+}
+
+func checkRejectedTurn(t *testing.T, reason error) {
+	t.Helper()
 	c := time.Now().UnixNano() % 1000000000000
 	var calls atomic.Int32
 	ai := &mockAIAdapter{callFn: func(_ context.Context, _ *aiModel.A2ARequest) (*aiModel.NormalizedResponse, error) {
@@ -217,7 +224,7 @@ func TestDurableStaleHandoffDoesNotRetry(t *testing.T) {
 	d := &mockDispatchEngine{dispatchFn: func(_ context.Context, _, _ int64, _ string, _ model.BotConfig, _ bool, _ string) error {
 		calls.Add(1)
 		dispatched <- struct{}{}
-		return dispatchIface.ErrStaleTurn
+		return reason
 	}}
 	svc, repo := testDurableSvc(t, ai, d)
 	defer repo.CancelTurn(context.Background(), c, c)
@@ -234,7 +241,7 @@ func TestDurableStaleHandoffDoesNotRetry(t *testing.T) {
 	}
 	time.Sleep(1500 * time.Millisecond)
 	if calls.Load() != 1 {
-		t.Fatalf("stale handoff retried %d times", calls.Load())
+		t.Fatalf("rejected turn retried %d times", calls.Load())
 	}
 }
 
