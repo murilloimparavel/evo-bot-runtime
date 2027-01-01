@@ -228,15 +228,23 @@ func (s *durableService) run(t *repository.DurableTurn) {
 				return
 			}
 			slog.Warn("pipeline.turn.ai_failed", "batch_ref", batchRef, "revision", t.Revision, "reason", aiFailureReason(err, response))
-			// A retry is still responsible for the reply. Only a terminal
-			// failure may produce a separate, idempotent notice.
-			if t.Attempts >= maxDurableAttempts {
-				s.failureNotice(ctx, t, last, batchID, err)
+			if t.Attempts < maxDurableAttempts {
+				s.retry(t)
+				return
 			}
-			s.retry(t)
-			return
+			// Persist the terminal receipt before HTTP. A worker restart can
+			// then resume dispatch without entering the model again.
+			response = finalNotice(ctx, t, last, err)
+			if response == nil {
+				s.quarantine(t, "attempt_limit")
+				return
+			}
+			t.FinalNotice = true
 		}
-		t.Content = appendResponseNotice(response.Content, last.ResponseNotice)
+		t.Content = response.Content
+		if !t.FinalNotice {
+			t.Content = appendResponseNotice(t.Content, last.ResponseNotice)
+		}
 		t.QueueRecovery = response.QueueRecovery && !response.TerminalHandoff
 		t.Provenance = response.KnowledgeProvenance
 		t.TerminalHandoff = response.TerminalHandoff
@@ -266,10 +274,17 @@ func (s *durableService) run(t *repository.DurableTurn) {
 			return
 		}
 		t.Phase = "dispatch"
+		if t.QueueRecovery || t.FinalNotice {
+			t.Attempts = 1
+		}
 	}
 	dispatchCtx := aiModel.WithResponseProvenance(ctx, t.Provenance)
 	dispatchCtx = aiModel.WithQueueRecovery(dispatchCtx, t.QueueRecovery)
-	dispatchCtx = dispatchIface.WithDelivery(dispatchCtx, batchID, func(ctx context.Context) error {
+	deliveryID := batchID
+	if t.FinalNotice {
+		deliveryID = "notice:" + batchID
+	}
+	dispatchCtx = dispatchIface.WithDelivery(dispatchCtx, deliveryID, func(ctx context.Context) error {
 		ok, err := s.repo.RenewTurn(ctx, t, turnLease)
 		if err != nil {
 			return err
@@ -304,6 +319,17 @@ func (s *durableService) run(t *repository.DurableTurn) {
 		}
 		slog.Warn("pipeline.turn.dispatch_failed", "batch_ref", batchRef, "revision", t.Revision, "attempt", t.Attempts)
 		s.quarantine(t, "dispatch_outcome_unknown")
+		return
+	}
+	// A notice alone is not a resolution. Keep the prior review path when
+	// the CRM was not explicitly asked to recover the human queue.
+	if t.FinalNotice && !t.QueueRecovery {
+		c, done := cleanupCtx()
+		if err := s.repo.MarkTurnNotified(c, t); err != nil {
+			slog.Warn("pipeline.turn.notice_marker_failed", "batch_ref", batchRef)
+		}
+		done()
+		s.quarantine(t, "attempt_limit")
 		return
 	}
 	c, done := cleanupCtx()
@@ -400,47 +426,23 @@ func (s *durableService) Shutdown(ctx context.Context) {
 	}
 }
 
-func (s *durableService) failureNotice(ctx context.Context, t *repository.DurableTurn, e model.MessageEvent, batchID string, cause error) {
+func finalNotice(ctx context.Context, t *repository.DurableTurn, e model.MessageEvent, cause error) *aiModel.NormalizedResponse {
 	if t.FailureNotified || ctx.Err() != nil {
-		return
+		return nil
 	}
 	notice := defaultAIFailureNotice
 	if v, ok := os.LookupEnv(aiFailureNoticeEnv); ok {
 		notice = strings.TrimSpace(v)
 	}
 	if notice == "" {
-		return
-	}
-	// Only explicit deferrals can request the CRM's guarded queue recovery.
-	// Never announce a successful handoff before the CRM verifies ownership.
-	if e.Metadata["agent_bot_name"] == "sofia_orquestradora_crcn" && e.Metadata["evoai_crm_event"] == "message_created" {
-		notice = "Recebi sua mensagem. Nossa equipe atende por aqui todos os dias, das 9h às 20h, no horário de Brasília."
-		if errors.Is(cause, aiIface.ErrProcessorDeferred) {
-			ctx = aiModel.WithQueueRecovery(ctx, true)
-		}
-	}
-	noticeContext := dispatchIface.WithDelivery(ctx, "notice:"+batchID, func(c context.Context) error {
-		ok, err := s.repo.RenewTurn(c, t, turnLease)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("turn superseded")
-		}
 		return nil
-	})
-	ids := make([]string, 0, len(t.Events))
-	for _, event := range t.Events {
-		ids = append(ids, event.MessageID)
 	}
-	noticeContext = dispatchIface.WithSourceMessages(noticeContext, ids, e.AgentBotID)
-	if err := s.dispatch.Dispatch(noticeContext, e.ContactID, e.ConversationID, notice, e.BotConfig, false, e.PostbackURL); err != nil {
-		slog.Warn("pipeline.turn.final_notice_failed", "batch_ref", telemetryRef(batchID))
-		return
+	result := &aiModel.NormalizedResponse{Content: notice}
+	if e.Metadata["agent_bot_name"] == "sofia_orquestradora_crcn" && e.Metadata["evoai_crm_event"] == "message_created" {
+		result.Content = "Recebi sua mensagem. Nossa equipe atende por aqui todos os dias, das 9h às 20h, no horário de Brasília."
+		result.QueueRecovery = errors.Is(cause, aiIface.ErrProcessorDeferred)
 	}
-	c, done := cleanupCtx()
-	defer done()
-	_ = s.repo.MarkTurnNotified(c, t)
+	return result
 }
 
 func turnBatchRef(t *repository.DurableTurn) string {

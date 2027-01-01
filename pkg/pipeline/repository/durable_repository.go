@@ -29,6 +29,8 @@ type DurableTurn struct {
 	Content          string               `json:"content,omitempty"`
 	Provenance       string               `json:"provenance,omitempty"`
 	QuarantineReason string               `json:"quarantine_reason,omitempty"`
+	LiveAfterMS      int64                `json:"live_after_ms,omitempty"`
+	FinalNotice      bool                 `json:"final_notice,omitempty"`
 	FailureNotified  bool                 `json:"failure_notified,omitempty"`
 	QueueRecovery    bool                 `json:"queue_recovery,omitempty"`
 	TerminalHandoff  bool                 `json:"terminal_handoff,omitempty"`
@@ -143,6 +145,18 @@ return 1`
 func durableKey(contactID, conversationID int64) string {
 	return fmt.Sprintf("bot_runtime:durable:v2:%d:%d", contactID, conversationID)
 }
+
+// Only the authenticated CRM sets this clock on a live, eligible Sofia input.
+// Neither the worker retry time nor the model's conversation history is evidence.
+func liveInputMS(e *model.MessageEvent) int64 {
+	b := e.Resolution
+	if b == nil || b.ResolvedMS < 0 || b.ReceivedMS <= b.ResolvedMS || b.ReceivedMS > time.Now().UnixMilli() ||
+		e.Metadata["agent_bot_name"] != "sofia_orquestradora_crcn" || e.Metadata["evoai_crm_event"] != "message_created" {
+		return 0
+	}
+	return b.ReceivedMS
+}
+
 func (r *redisPipelineRepository) AcceptEvent(ctx context.Context, e *model.MessageEvent) error {
 	raw, err := json.Marshal(e)
 	if err != nil {
@@ -162,36 +176,56 @@ func (r *redisPipelineRepository) AcceptEvent(ctx context.Context, e *model.Mess
 	result, err := r.rdb.Eval(ctx, `
  if redis.call('EXISTS',KEYS[4]) == 1 then return -1 end
  local current=redis.call('GET',KEYS[7])
+ local live=redis.call('GET',KEYS[8])
  local key=KEYS[1]
+ local epoch=ARGV[3]
+ local received=tonumber(ARGV[4])
  if current then
-   if tonumber(ARGV[3]) < tonumber(current) then return -2 end
+   if live and live==current and tonumber(epoch)<=tonumber(current) then
+     if received<=tonumber(current) then return -2 end
+     epoch=current
+   elseif tonumber(epoch)<tonumber(current) then return -2 end
    key=key..':cycle:'..current
  end
  local blocked=redis.call('ZSCORE',KEYS[5],key)
- -- A resolution separates only later inputs. Never rotate the blocked payload,
- -- its score, or its receipts. Concurrent arrivals share one new cycle.
- local advance = blocked or (current and ARGV[3] ~= current)
+ local advance = blocked or (current and epoch ~= current)
  if advance then
    if redis.call('EXISTS',key..':lease') == 1 or redis.call('ZSCORE',KEYS[3],key) then return -2 end
+   live=false
    if blocked then
-     if ARGV[3] == '0' or tonumber(ARGV[3]) <= tonumber(blocked) or redis.call('EXISTS',key) == 0 then return -2 end
+     local frozen=redis.call('GET',key)
+     if not frozen then return -2 end
+     if tonumber(epoch)<=tonumber(blocked) then
+       -- No resolution: require a strictly newer input and an intact
+       -- quarantined turn. Leave its bytes, score and receipts untouched.
+       if received<=tonumber(blocked) then return -2 end
+       local ok,old=pcall(cjson.decode,frozen)
+       if not ok or type(old)~='table' or old.key~=key or not old.quarantine_reason
+           or type(old.events)~='table' or #old.events==0 then return -2 end
+       epoch=blocked
+       live=epoch
+     end
    elseif redis.call('EXISTS',key) == 1 then return -2 end
-   key=KEYS[1]..':cycle:'..ARGV[3]
+   key=KEYS[1]..':cycle:'..epoch
    if redis.call('EXISTS',key,key..':lease') ~= 0 or redis.call('ZSCORE',KEYS[5],key) then return -2 end
  end
  if redis.call('EXISTS',KEYS[6]) == 1 then return -1 end
  if redis.call('EXISTS',KEYS[2]) == 1 then return 0 end
  local raw=redis.call('GET',key); local t
  if raw then t=cjson.decode(raw) else t={key=key,revision=0,events={}} end
+ if live then t.live_after_ms=tonumber(live) end
  table.insert(t.events,ARGV[1]); t.revision=t.revision+1
  t.phase='waiting'; t.token=''; t.due_at=tonumber(ARGV[2]); t.attempts=0
- t.content=nil; t.provenance=nil; t.terminal_handoff=nil; t.queue_recovery=nil; t.failure_notified=nil
+ t.content=nil; t.provenance=nil; t.terminal_handoff=nil; t.queue_recovery=nil; t.failure_notified=nil; t.final_notice=nil
  local value=cjson.encode(t)
- if advance then redis.call('SET',KEYS[7],ARGV[3]) end
+ if advance then
+   redis.call('SET',KEYS[7],epoch)
+   if live then redis.call('SET',KEYS[8],live) else redis.call('DEL',KEYS[8]) end
+ end
  redis.call('SET',key,value)
  redis.call('SET',KEYS[2],'1')
  redis.call('ZADD',KEYS[3],ARGV[2],key); return 1
- `, []string{key, receipt, readyTurnsKey, legacyKey, quarantineTurnsKey, legacyReceipt, key + ":current"}, raw, time.Now().Add(time.Duration(e.BotConfig.DebounceTime)*time.Second).UnixMilli(), resolved).Int()
+ `, []string{key, receipt, readyTurnsKey, legacyKey, quarantineTurnsKey, legacyReceipt, key + ":current", key + ":live"}, raw, time.Now().Add(time.Duration(e.BotConfig.DebounceTime)*time.Second).UnixMilli(), resolved, liveInputMS(e)).Int()
 	if err != nil {
 		return err
 	}
@@ -250,7 +284,11 @@ func (r *redisPipelineRepository) ClaimTurn(ctx context.Context, key, token stri
 				break
 			}
 			base, epoch, cycle := strings.Cut(key, ":cycle:")
-			if durableKey(decoded.ContactID, decoded.ConversationID) != base || (cycle && (decoded.Resolution == nil || fmt.Sprint(decoded.Resolution.ResolvedMS) != epoch)) {
+			validEpoch := !cycle || (decoded.Resolution != nil && fmt.Sprint(decoded.Resolution.ResolvedMS) == epoch)
+			if t.LiveAfterMS != 0 {
+				validEpoch = cycle && fmt.Sprint(t.LiveAfterMS) == epoch && liveInputMS(&decoded) > t.LiveAfterMS
+			}
+			if durableKey(decoded.ContactID, decoded.ConversationID) != base || !validEpoch {
 				err = errors.New("event identity does not match turn")
 				break
 			}
@@ -302,9 +340,11 @@ func (r *redisPipelineRepository) RenewTurn(ctx context.Context, t *DurableTurn,
 }
 func (r *redisPipelineRepository) SaveTurnResult(ctx context.Context, t *DurableTurn, content, proof string, terminal bool) (bool, error) {
 	n, err := r.rdb.Eval(ctx, guardTurn+`
+ t.final_notice=(ARGV[7]=='true')
+ if t.final_notice or ARGV[6]=='true' then t.attempts=1 end
  t.phase='dispatch'; t.content=ARGV[3]; t.provenance=ARGV[4]; t.terminal_handoff=(ARGV[5]=='true'); t.queue_recovery=(ARGV[6]=='true')
  redis.call('SET',KEYS[1],cjson.encode(t)); return 1
- `, []string{t.Key, readyTurnsKey, t.Key + ":lease"}, t.Revision, t.Token, content, proof, fmt.Sprint(terminal), fmt.Sprint(t.QueueRecovery && !terminal)).Int()
+ `, []string{t.Key, readyTurnsKey, t.Key + ":lease"}, t.Revision, t.Token, content, proof, fmt.Sprint(terminal), fmt.Sprint(t.QueueRecovery && !terminal), fmt.Sprint(t.FinalNotice)).Int()
 	return n == 1, err
 }
 func (r *redisPipelineRepository) RetryTurn(ctx context.Context, t *DurableTurn, delay time.Duration) error {

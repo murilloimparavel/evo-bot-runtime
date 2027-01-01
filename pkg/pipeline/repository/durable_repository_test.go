@@ -572,3 +572,76 @@ func TestRecoveryDurableExpiredLeaseRecoversSavedResponse(t *testing.T) {
 		t.Fatal("old token cleaned recovered turn")
 	}
 }
+
+func TestSofia3054FreshInputIsolation(t *testing.T) {
+	ctx := context.Background()
+	c := time.Now().UnixNano() % 1000000000000
+	r := durableRepo(t)
+	client := redis.NewClient(testhelpers.RedisOptions())
+	defer client.Close()
+	key := fmt.Sprintf("bot_runtime:durable:v2:%d:%d", c, c)
+	q := "bot_runtime:durable:v2:quarantine"
+	ms := time.Now().UnixMilli() - 5000
+	fresh := func(id string, when int64) *model.MessageEvent {
+		e := eventFor(c, id, "nova entrada")
+		e.Resolution = &model.ResolutionBoundary{ReceivedMS: when}
+		e.Metadata = map[string]any{"agent_bot_name": "sofia_orquestradora_crcn", "evoai_crm_event": "message_created"}
+		return e
+	}
+	if err := r.AcceptEvent(ctx, fresh("old", ms-100)); err != nil {
+		t.Fatal(err)
+	}
+	old, err := r.ClaimTurn(ctx, key, "first", time.Minute)
+	if err != nil || old == nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.QuarantineTurn(ctx, old, "processor_outcome_unknown"); !ok || err != nil {
+		t.Fatal(err)
+	}
+	client.ZAdd(ctx, q, redis.Z{Member: key, Score: float64(ms)})
+	frozen := client.Get(ctx, key).Val()
+	cycle := fmt.Sprintf("%s:cycle:%d", key, ms)
+	defer func() {
+		client.ZRem(ctx, q, key, cycle)
+		client.ZRem(ctx, "bot_runtime:durable:v2:ready", cycle)
+		client.Del(ctx, key, key+":current", key+":live", cycle, cycle+":lease")
+	}()
+	for _, when := range []int64{ms - 1, ms, time.Now().UnixMilli() + 60000} {
+		if !errors.Is(r.AcceptEvent(ctx, fresh("unsafe", when)), repository.ErrTurnQuarantined) {
+			t.Fatal("unsafe boundary accepted")
+		}
+	}
+	other := fresh("foreign", ms+1)
+	other.Metadata = nil
+	if !errors.Is(r.AcceptEvent(ctx, other), repository.ErrTurnQuarantined) {
+		t.Fatal("missing scope accepted")
+	}
+	results := make(chan error, 10)
+	for i := 0; i < 10; i++ {
+		go func() { results <- r.AcceptEvent(ctx, fresh("new", ms+100)) }()
+	}
+	for i := 0; i < 10; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !errors.Is(r.AcceptEvent(ctx, fresh("late", ms-2)), repository.ErrTurnQuarantined) {
+		t.Fatal("stale event joined new turn")
+	}
+	if err := r.AcceptEvent(ctx, fresh("more", ms+200)); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := r.ClaimTurn(ctx, cycle, "next", time.Minute)
+	if err != nil || turn == nil || len(turn.Events) != 2 || turn.Events[0].MessageID != "new" || turn.Events[1].MessageID != "more" {
+		t.Fatal("wrong batch", err)
+	}
+	if client.Get(ctx, key).Val() != frozen || client.ZScore(ctx, q, key).Val() != float64(ms) {
+		t.Fatal("modified quarantine")
+	}
+	if ok, err := r.CompleteTurn(ctx, turn); !ok || err != nil {
+		t.Fatal(err)
+	}
+	if err := r.AcceptEvent(ctx, fresh("next", ms+300)); err != nil {
+		t.Fatal(err)
+	}
+}
